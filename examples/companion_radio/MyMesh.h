@@ -224,6 +224,9 @@ private:
   uint8_t *sign_data;
   uint32_t sign_data_len;
   unsigned long dirty_contacts_expiry;
+  unsigned long _next_tracker_beacon;
+  unsigned long _last_motion_beacon;
+  unsigned long _debug_beacon_timer;
 
   TransportKey send_scope;
 

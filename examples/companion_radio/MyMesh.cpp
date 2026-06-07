@@ -863,6 +863,9 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   next_ack_idx = 0;
   sign_data = NULL;
   dirty_contacts_expiry = 0;
+  _next_tracker_beacon = 0;
+  _last_motion_beacon = 0;
+  _debug_beacon_timer = 0;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -934,7 +937,26 @@ void MyMesh::begin(bool has_display) {
   _prefs.cr = constrain(_prefs.cr, 5, 8);
   _prefs.tx_power_dbm = constrain(_prefs.tx_power_dbm, -9, MAX_LORA_TX_POWER);
   _prefs.gps_enabled = constrain(_prefs.gps_enabled, 0, 1);  // Ensure boolean 0 or 1
-  _prefs.gps_interval = constrain(_prefs.gps_interval, 0, 86400);  // Max 24 hours
+  // Silence buzzer permanently — persist so UITask picks it up on init.
+  if (!_prefs.buzzer_quiet) {
+    _prefs.buzzer_quiet = 1;
+    savePrefs();
+  }
+  // Treat any out-of-range value (incl. 0xFFFFFFFF from uninitialized flash) as "use default".
+  // Also reset exactly 3600 — that was the artifact value from old firmware constrain(0xFFFFFFFF,60,3600).
+  if (_prefs.gps_interval < 60 || _prefs.gps_interval >= 3600) {
+    _prefs.gps_interval = 900;  // default: 15 minutes
+    savePrefs();  // persist the corrected default so it survives reboot
+  }
+
+#if ENV_INCLUDE_GPS == 1
+  // Arm the tracker beacon timer; wait one full interval before first beacon
+  // so GPS has time to acquire a fix after boot.
+  if (_prefs.gps_enabled && _prefs.gps_interval > 0)
+    _next_tracker_beacon = millis() + (unsigned long)_prefs.gps_interval * 1000UL;
+  // Debug beacon: flood position advert every 5 min regardless of gps_interval setting.
+  _debug_beacon_timer = millis() + 5UL * 60UL * 1000UL;
+#endif
 
 #ifdef BLE_PIN_CODE // 123456 by default
   if (_prefs.ble_pin == 0) {
@@ -1807,10 +1829,22 @@ void MyMesh::handleCmdFrame(size_t len) {
         // Update node preferences for GPS settings
         if (strcmp(sp, "gps") == 0) {
           _prefs.gps_enabled = (np[0] == '1') ? 1 : 0;
+          // Re-arm (or disarm) the tracker beacon timer immediately.
+          if (_prefs.gps_enabled && _prefs.gps_interval > 0)
+            _next_tracker_beacon = millis() + (unsigned long)_prefs.gps_interval * 1000UL;
+          else
+            _next_tracker_beacon = 0;
           savePrefs();
         } else if (strcmp(sp, "gps_interval") == 0) {
           uint32_t interval_seconds = atoi(np);
-          _prefs.gps_interval = constrain(interval_seconds, 0, 86400);
+          if (interval_seconds > 0)
+            interval_seconds = constrain(interval_seconds, 60, 3600);  // 1 min..1 hour
+          _prefs.gps_interval = interval_seconds;
+          // Re-arm the tracker beacon timer with the new interval.
+          if (_prefs.gps_enabled && _prefs.gps_interval > 0)
+            _next_tracker_beacon = millis() + (unsigned long)_prefs.gps_interval * 1000UL;
+          else
+            _next_tracker_beacon = 0;
           savePrefs();
         }
         #endif
@@ -2221,6 +2255,60 @@ void MyMesh::loop() {
   } else {
     checkSerialInterface();
   }
+
+#if ENV_INCLUDE_GPS == 1
+  // Periodic GPS tracker beacon: flood an advert with current position.
+  if (_prefs.gps_enabled && _prefs.gps_interval > 0 && _next_tracker_beacon > 0 &&
+      (sensors.node_lat != 0.0 || sensors.node_lon != 0.0) &&
+      millisHasNowPassed(_next_tracker_beacon)) {
+    _next_tracker_beacon = millis() + (unsigned long)_prefs.gps_interval * 1000UL;
+    auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+    if (pkt) sendFlood(pkt);
+    { ChannelDetails ch;
+      if (getChannel(0, ch) && ch.name[0] != 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "{\"type\":\"interval\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u}",
+                 sensors.node_lat, sensors.node_lon, sensors.node_altitude, board.getBattMilliVolts());
+        sendGroupMessage((uint32_t)(millis()/1000), ch.channel, _prefs.node_name, msg, strlen(msg));
+      }
+    }
+  }
+
+  // Motion-triggered beacon: max once every 5 min to save battery.
+  if (_prefs.gps_enabled && sensors.hasMotion()) {
+    sensors.clearMotion();
+    if (millisHasNowPassed(_last_motion_beacon) &&
+        (sensors.node_lat != 0.0 || sensors.node_lon != 0.0)) {
+      _last_motion_beacon = millis() + 5UL * 60UL * 1000UL;
+      auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+      if (pkt) sendFlood(pkt);
+      ChannelDetails ch;
+      if (getChannel(0, ch) && ch.name[0] != 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "{\"type\":\"motion\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u}",
+                 sensors.node_lat, sensors.node_lon, sensors.node_altitude, board.getBattMilliVolts());
+        sendGroupMessage((uint32_t)(millis()/1000), ch.channel, _prefs.node_name, msg, strlen(msg));
+      }
+    }
+  }
+
+  // Debug beacon: every 5 min — always fires so we can see device is alive even without GPS fix.
+  if (_debug_beacon_timer > 0 && millisHasNowPassed(_debug_beacon_timer)) {
+    _debug_beacon_timer = millis() + 5UL * 60UL * 1000UL;
+    if (sensors.node_lat != 0.0 || sensors.node_lon != 0.0) {
+      auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+      if (pkt) sendFlood(pkt);
+    }
+    ChannelDetails ch;
+    if (getChannel(0, ch) && ch.name[0] != 0) {
+      char msg[128];
+      snprintf(msg, sizeof(msg), "{\"type\":\"debug\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u,\"gps\":%d,\"int\":%u}",
+               sensors.node_lat, sensors.node_lon, sensors.node_altitude,
+               board.getBattMilliVolts(), (int)_prefs.gps_enabled, _prefs.gps_interval);
+      sendGroupMessage((uint32_t)(millis()/1000), ch.channel, _prefs.node_name, msg, strlen(msg));
+    }
+  }
+#endif
 
   // is there are pending dirty contacts write needed?
   if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
