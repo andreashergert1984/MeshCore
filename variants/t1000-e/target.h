@@ -14,6 +14,9 @@
 
 class T1000SensorManager: public SensorManager {
   bool gps_active = false;
+  uint32_t gps_interval_secs = 0;
+  bool accel_ok = false;
+  bool motion_detected = false;
   LocationProvider * _nmea;
 
   void start_gps();
@@ -29,6 +32,8 @@ public:
   const char* getSettingValue(int i) const override;
   bool setSettingValue(const char* name, const char* value) override;
   LocationProvider* getLocationProvider() { return _nmea; }
+  bool hasMotion() const { return motion_detected; }
+  void clearMotion() { motion_detected = false; }
 };
 
 #ifdef DISPLAY_CLASS

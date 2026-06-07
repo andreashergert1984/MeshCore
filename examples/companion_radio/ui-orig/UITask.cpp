@@ -86,6 +86,16 @@ void UITask::begin(DisplayDriver* display, SensorManager* sensors, NodePrefs* no
   _userButtonAnalog->onLongPress([this]() { handleButtonLongPress(); });
   _userButtonAnalog->onAnyPress([this]() { handleButtonAnyPress(); });
 #endif
+#if ENV_INCLUDE_GPS == 1
+  if (_sensors != NULL && _node_prefs != NULL) {
+    _sensors->setSettingValue("gps", _node_prefs->gps_enabled ? "1" : "0");
+    if (_node_prefs->gps_interval > 0) {
+      char interval_str[12];
+      sprintf(interval_str, "%u", _node_prefs->gps_interval);
+      _sensors->setSettingValue("gps_interval", interval_str);
+    }
+  }
+#endif
   ui_started_at = millis();
 }
 
@@ -416,19 +426,18 @@ void UITask::handleButtonTriplePress() {
 void UITask::handleButtonQuadruplePress() {
   MESH_DEBUG_PRINTLN("UITask: quad press triggered");
   if (_sensors != NULL) {
-    // toggle GPS onn/off
+    // toggle GPS on/off
     int num = _sensors->getNumSettings();
     for (int i = 0; i < num; i++) {
       if (strcmp(_sensors->getSettingName(i), "gps") == 0) {
-        if (strcmp(_sensors->getSettingValue(i), "1") == 0) {
-          _sensors->setSettingValue("gps", "0");
-          notify(UIEventType::ack);
-          sprintf(_alert, "GPS: Disabled");
-        } else {
-          _sensors->setSettingValue("gps", "1");
-          notify(UIEventType::ack);
-          sprintf(_alert, "GPS: Enabled");
+        bool enable = strcmp(_sensors->getSettingValue(i), "1") != 0;
+        _sensors->setSettingValue("gps", enable ? "1" : "0");
+        if (_node_prefs != NULL) {
+          _node_prefs->gps_enabled = enable ? 1 : 0;
         }
+        the_mesh.savePrefs();
+        notify(UIEventType::ack);
+        sprintf(_alert, enable ? "GPS: Enabled" : "GPS: Disabled");
         break;
       }
     }
