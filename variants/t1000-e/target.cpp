@@ -1,7 +1,47 @@
 #include <Arduino.h>
+#include <Wire.h>
 #include "t1000e_sensors.h"
 #include "target.h"
 #include <helpers/sensors/MicroNMEALocationProvider.h>
+
+// ---- QMA6100P minimal driver ------------------------------------------------
+#define QMA6100P_ADDR     0x12
+#define QMA6100P_REG_ID   0x00
+#define QMA6100P_REG_XOUT 0x01   // 6 bytes: XL, XH, YL, YH, ZL, ZH
+#define QMA6100P_REG_RANGE 0x0F
+#define QMA6100P_REG_BW   0x10
+#define QMA6100P_REG_PM   0x11
+#define QMA6100P_REG_RST  0x36
+
+static void qma_write(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(QMA6100P_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission();
+}
+
+static uint8_t qma_read(uint8_t reg) {
+  Wire.beginTransmission(QMA6100P_ADDR);
+  Wire.write(reg);
+  Wire.endTransmission(false);
+  Wire.requestFrom((uint8_t)QMA6100P_ADDR, (uint8_t)1);
+  return Wire.available() ? Wire.read() : 0xFF;
+}
+
+static bool qma_read_xyz(int16_t &x, int16_t &y, int16_t &z) {
+  Wire.beginTransmission(QMA6100P_ADDR);
+  Wire.write(QMA6100P_REG_XOUT);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)QMA6100P_ADDR, (uint8_t)6) != 6) return false;
+  uint8_t b[6];
+  for (int i = 0; i < 6; i++) b[i] = Wire.read();
+  // 14-bit signed: data in bits[15:2] of the 16-bit word
+  x = (int16_t)((b[1] << 8) | b[0]) >> 2;
+  y = (int16_t)((b[3] << 8) | b[2]) >> 2;
+  z = (int16_t)((b[5] << 8) | b[4]) >> 2;
+  return true;
+}
+// -----------------------------------------------------------------------------
 
 T1000eBoard board;
 
@@ -131,6 +171,28 @@ void T1000SensorManager::stop_gps() {
 bool T1000SensorManager::begin() {
   // init GPS
   Serial1.begin(115200);
+
+#ifdef HAS_QMA6100P
+  // Power on accelerometer rail
+  pinMode(PIN_3V3_ACC_EN, OUTPUT);
+  digitalWrite(PIN_3V3_ACC_EN, HIGH);
+  delay(20);
+
+  uint8_t id = qma_read(QMA6100P_REG_ID);
+  if (id == 0x90 || id == 0x91) {
+    // Soft reset
+    qma_write(QMA6100P_REG_RST, 0xB6);
+    delay(5);
+    qma_write(QMA6100P_REG_RST, 0x00);
+    delay(20);
+    qma_write(QMA6100P_REG_RANGE, 0x01);  // ±2g — most sensitive for motion
+    qma_write(QMA6100P_REG_BW,   0x09);  // ODR 100 Hz
+    qma_write(QMA6100P_REG_PM,   0x80);  // normal active mode
+    delay(10);
+    accel_ok = true;
+  }
+#endif
+
   return true;
 }
 
@@ -156,31 +218,59 @@ void T1000SensorManager::loop() {
       node_lat = ((double)_nmea->getLatitude())/1000000.;
       node_lon = ((double)_nmea->getLongitude())/1000000.;
       node_altitude = ((double)_nmea->getAltitude()) / 1000.0;
-      //Serial.printf("lat %f lon %f\r\n", _lat, _lon);
     }
     next_gps_update = millis() + 1000;
   }
+
+#ifdef HAS_QMA6100P
+  // Poll accelerometer every 250ms; detect motion by comparing consecutive readings.
+  static long next_accel_poll = 0;
+  static int16_t last_x = 0, last_y = 0, last_z = 0;
+  static bool accel_baseline_set = false;
+
+  if (accel_ok && millis() > next_accel_poll) {
+    next_accel_poll = millis() + 250;
+    int16_t x, y, z;
+    if (qma_read_xyz(x, y, z)) {
+      if (accel_baseline_set) {
+        // At ±2g / 14-bit: 1g = 4096 counts. Threshold ~0.1g = 410 counts.
+        int16_t dx = x - last_x, dy = y - last_y, dz = z - last_z;
+        if (abs(dx) > 410 || abs(dy) > 410 || abs(dz) > 410) {
+          motion_detected = true;
+        }
+      }
+      last_x = x; last_y = y; last_z = z;
+      accel_baseline_set = true;
+    }
+  }
+#endif
 }
 
-int T1000SensorManager::getNumSettings() const { return 1; }  // just one supported: "gps" (power switch)
+int T1000SensorManager::getNumSettings() const { return 2; }
 
 const char* T1000SensorManager::getSettingName(int i) const {
-  return i == 0 ? "gps" : NULL;
+  if (i == 0) return "gps";
+  if (i == 1) return "gps_interval";
+  return NULL;
 }
 const char* T1000SensorManager::getSettingValue(int i) const {
-  if (i == 0) {
-    return gps_active ? "1" : "0";
-  }
+  static char interval_buf[12];
+  if (i == 0) return gps_active ? "1" : "0";
+  if (i == 1) { sprintf(interval_buf, "%u", gps_interval_secs); return interval_buf; }
   return NULL;
 }
 bool T1000SensorManager::setSettingValue(const char* name, const char* value) {
   if (strcmp(name, "gps") == 0) {
     if (strcmp(value, "0") == 0) {
-      sleep_gps(); // sleep for faster fix !
+      sleep_gps();
     } else {
       start_gps();
     }
     return true;
   }
-  return false;  // not supported
+  if (strcmp(name, "gps_interval") == 0) {
+    gps_interval_secs = (uint32_t)atoi(value);
+    return true;
+  }
+  return false;
 }
