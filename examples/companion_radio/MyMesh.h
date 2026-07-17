@@ -203,6 +203,7 @@ private:
   void saveChannels() { _store->saveChannels(this); }
   void saveContacts();
   ContactInfo* findHomeCompanion();  // Find home assistant companion for tracker
+  void buildTrackerJson(char* buf, size_t buf_len, const char* event, bool debug_info);
   void sendTrackerBeacon(const char* event, bool debug_info);
   void serviceTrackerSend();
   bool checkTrackerAck(const uint8_t* data);
@@ -233,17 +234,21 @@ private:
   unsigned long _debug_beacon_timer;
 
   // autonomous tracker beacon send: ACK-tracked retries with path repair,
-  // modeled on the SensorMesh alert queue
+  // modeled on the SensorMesh alert queue. JSON is rebuilt per attempt so
+  // retries carry current coordinates, not the position at queue time.
   struct TrackerSend {
-    char text[MAX_TEXT_LEN + 1];
+    char event[12];
     uint32_t timestamp;
     uint32_t expected_acks[4];
     unsigned long send_expiry;
     uint8_t attempt;       // next attempt to send (0..3), 0xFF = idle
     uint8_t max_attempts;
+    bool debug_info;
   };
   TrackerSend _tracker_send;
   bool _tracker_moved;     // motion since last ACKed beacon => out_path likely stale
+  double _last_beacon_lat, _last_beacon_lon;   // position last transmitted
+  unsigned long _next_distance_check;
 
   TransportKey send_scope;
 

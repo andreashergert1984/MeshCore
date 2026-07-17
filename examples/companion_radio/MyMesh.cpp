@@ -499,32 +499,39 @@ ContactInfo* MyMesh::findHomeCompanion() {
 
 #if ENV_INCLUDE_GPS == 1
 
-#define TRACKER_SEND_IDLE          0xFF
-#define TRACKER_MAX_ATTEMPTS       4
-#define TRACKER_ACK_MARGIN_MILLIS  3000
+#define TRACKER_SEND_IDLE           0xFF
+#define TRACKER_MAX_ATTEMPTS        4
+#define TRACKER_ACK_MARGIN_MILLIS   3000
+#define TRACKER_DIST_THRESHOLD_M    300.0
+#define TRACKER_DIST_SPACING_MILLIS (2UL * 60UL * 1000UL)
 
-void MyMesh::sendTrackerBeacon(const char* event, bool debug_info) {
-  char json[MAX_TEXT_LEN + 1];
+void MyMesh::buildTrackerJson(char* buf, size_t buf_len, const char* event, bool debug_info) {
   uint32_t now = getRTCClock()->getCurrentTime();
   if (debug_info) {
-    snprintf(json, sizeof(json),
+    snprintf(buf, buf_len,
              "{\"type\":\"tracker\",\"event\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u,\"gps\":%d,\"int\":%u,\"time\":%u}",
              event, sensors.node_lat, sensors.node_lon, sensors.node_altitude,
              board.getBattMilliVolts(), (int)_prefs.gps_enabled, _prefs.gps_interval, now);
   } else {
-    snprintf(json, sizeof(json),
+    snprintf(buf, buf_len,
              "{\"type\":\"tracker\",\"event\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u,\"time\":%u}",
              event, sensors.node_lat, sensors.node_lon, sensors.node_altitude,
              board.getBattMilliVolts(), now);
   }
+}
 
+void MyMesh::sendTrackerBeacon(const char* event, bool debug_info) {
   ContactInfo* companion = findHomeCompanion();
   if (companion == NULL) {
     // no companion contact known -- best effort on public channel 0
+    char json[MAX_TEXT_LEN + 1];
+    buildTrackerJson(json, sizeof(json), event, debug_info);
     ChannelDetails ch;
     if (getChannel(0, ch) && ch.name[0] != 0) {
-      sendGroupMessage(now, ch.channel, _prefs.node_name, json, strlen(json));
+      sendGroupMessage(getRTCClock()->getCurrentTime(), ch.channel, _prefs.node_name, json, strlen(json));
     }
+    _last_beacon_lat = sensors.node_lat;
+    _last_beacon_lon = sensors.node_lon;
     return;
   }
 
@@ -538,8 +545,9 @@ void MyMesh::sendTrackerBeacon(const char* event, bool debug_info) {
     resetPathTo(*companion);
   }
 
-  strncpy(_tracker_send.text, json, MAX_TEXT_LEN);
-  _tracker_send.text[MAX_TEXT_LEN] = 0;
+  strncpy(_tracker_send.event, event, sizeof(_tracker_send.event) - 1);
+  _tracker_send.event[sizeof(_tracker_send.event) - 1] = 0;
+  _tracker_send.debug_info = debug_info;
   _tracker_send.timestamp = getRTCClock()->getCurrentTimeUnique();
   memset(_tracker_send.expected_acks, 0, sizeof(_tracker_send.expected_acks));
   _tracker_send.attempt = 0;
@@ -570,15 +578,21 @@ void MyMesh::serviceTrackerSend() {
     resetPathTo(*companion);
   }
 
+  // rebuild the JSON each attempt so retries carry current coordinates
+  char json[MAX_TEXT_LEN + 1];
+  buildTrackerJson(json, sizeof(json), _tracker_send.event, _tracker_send.debug_info);
+
   uint32_t expected_ack = 0, est_timeout = 0;
   int result = sendMessage(*companion, _tracker_send.timestamp, _tracker_send.attempt,
-                           _tracker_send.text, expected_ack, est_timeout);
+                           json, expected_ack, est_timeout);
   if (result == MSG_SEND_FAILED) {
     _tracker_send.attempt = TRACKER_SEND_IDLE;
     return;
   }
   MESH_DEBUG_PRINTLN("Tracker: attempt %d sent %s", (uint32_t)_tracker_send.attempt,
                      result == MSG_SEND_SENT_DIRECT ? "DIRECT" : "FLOOD");
+  _last_beacon_lat = sensors.node_lat;
+  _last_beacon_lon = sensors.node_lon;
   _tracker_send.expected_acks[_tracker_send.attempt] = expected_ack;
   _tracker_send.attempt++;
   _tracker_send.send_expiry = futureMillis(est_timeout + TRACKER_ACK_MARGIN_MILLIS);
@@ -986,6 +1000,8 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   memset(&_tracker_send, 0, sizeof(_tracker_send));
   _tracker_send.attempt = 0xFF;   // idle
   _tracker_moved = false;
+  _last_beacon_lat = _last_beacon_lon = 0;
+  _next_distance_check = 0;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -2408,6 +2424,21 @@ void MyMesh::loop() {
       if (pkt) sendFlood(pkt);
     }
     sendTrackerBeacon("debug", true);
+  }
+
+  // Distance-triggered beacon: moved > ~300 m since last transmitted position,
+  // min 2 min spacing. No advert here -- the message itself carries the position.
+  if (_prefs.gps_enabled && millisHasNowPassed(_next_distance_check)) {
+    _next_distance_check = millis() + 5000UL;   // evaluate every 5s, keep FP math off the hot loop
+    if ((sensors.node_lat != 0.0 || sensors.node_lon != 0.0) &&
+        (_last_beacon_lat != 0.0 || _last_beacon_lon != 0.0)) {
+      double dy = (sensors.node_lat - _last_beacon_lat) * 111320.0;
+      double dx = (sensors.node_lon - _last_beacon_lon) * 111320.0 * cos(sensors.node_lat * PI / 180.0);
+      if (dx*dx + dy*dy >= TRACKER_DIST_THRESHOLD_M * TRACKER_DIST_THRESHOLD_M) {
+        _next_distance_check = millis() + TRACKER_DIST_SPACING_MILLIS;
+        sendTrackerBeacon("distance", false);
+      }
+    }
   }
 
   serviceTrackerSend();
