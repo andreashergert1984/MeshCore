@@ -409,6 +409,9 @@ void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
 }
 
 ContactInfo*  MyMesh::processAck(const uint8_t *data) {
+#if ENV_INCLUDE_GPS == 1
+  if (checkTrackerAck(data)) return findHomeCompanion();
+#endif
   // see if matches any in a table
   for (int i = 0; i < EXPECTED_ACK_TABLE_SIZE; i++) {
     if (memcmp(data, &expected_ack_table[i].ack, 4) == 0) { // got an ACK from recipient
@@ -482,6 +485,120 @@ bool MyMesh::filterRecvFloodPacket(mesh::Packet* packet) {
 bool MyMesh::allowPacketForward(const mesh::Packet* packet) {
   return _prefs.client_repeat != 0;
 }
+
+ContactInfo* MyMesh::findHomeCompanion() {
+  // Home Assistant companion public key (first 6 bytes): 19a80995d232
+  const uint8_t ha_companion_key[6] = {0x19, 0xa8, 0x09, 0x95, 0xd2, 0x32};
+
+  // Look for the HA companion in contacts
+  ContactInfo* companion = lookupContactByPubKey(ha_companion_key, 6);
+
+  // Return companion even without path (for debugging), caller checks path_len
+  return companion;
+}
+
+#if ENV_INCLUDE_GPS == 1
+
+#define TRACKER_SEND_IDLE          0xFF
+#define TRACKER_MAX_ATTEMPTS       4
+#define TRACKER_ACK_MARGIN_MILLIS  3000
+
+void MyMesh::sendTrackerBeacon(const char* event, bool debug_info) {
+  char json[MAX_TEXT_LEN + 1];
+  uint32_t now = getRTCClock()->getCurrentTime();
+  if (debug_info) {
+    snprintf(json, sizeof(json),
+             "{\"type\":\"tracker\",\"event\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u,\"gps\":%d,\"int\":%u,\"time\":%u}",
+             event, sensors.node_lat, sensors.node_lon, sensors.node_altitude,
+             board.getBattMilliVolts(), (int)_prefs.gps_enabled, _prefs.gps_interval, now);
+  } else {
+    snprintf(json, sizeof(json),
+             "{\"type\":\"tracker\",\"event\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u,\"time\":%u}",
+             event, sensors.node_lat, sensors.node_lon, sensors.node_altitude,
+             board.getBattMilliVolts(), now);
+  }
+
+  ContactInfo* companion = findHomeCompanion();
+  if (companion == NULL) {
+    // no companion contact known -- best effort on public channel 0
+    ChannelDetails ch;
+    if (getChannel(0, ch) && ch.name[0] != 0) {
+      sendGroupMessage(now, ch.channel, _prefs.node_name, json, strlen(json));
+    }
+    return;
+  }
+
+  // debug beacons are low priority: never preempt an in-flight interval/motion send
+  if (debug_info && _tracker_send.attempt != TRACKER_SEND_IDLE) return;
+
+  // motion since last ACKed beacon means the stored path was learned somewhere
+  // else -- discard it so this send goes flood and brings back a fresh path
+  if (_tracker_moved && companion->out_path_len != OUT_PATH_UNKNOWN) {
+    MESH_DEBUG_PRINTLN("Tracker: moved since last ACK, resetting path");
+    resetPathTo(*companion);
+  }
+
+  strncpy(_tracker_send.text, json, MAX_TEXT_LEN);
+  _tracker_send.text[MAX_TEXT_LEN] = 0;
+  _tracker_send.timestamp = getRTCClock()->getCurrentTimeUnique();
+  memset(_tracker_send.expected_acks, 0, sizeof(_tracker_send.expected_acks));
+  _tracker_send.attempt = 0;
+  _tracker_send.max_attempts = debug_info ? 2 : TRACKER_MAX_ATTEMPTS;
+  _tracker_send.send_expiry = 0;   // send on next serviceTrackerSend()
+}
+
+void MyMesh::serviceTrackerSend() {
+  if (_tracker_send.attempt == TRACKER_SEND_IDLE) return;
+  if (_tracker_send.send_expiry && !millisHasNowPassed(_tracker_send.send_expiry)) return;
+
+  if (_tracker_send.attempt >= _tracker_send.max_attempts) {  // all attempts unanswered
+    MESH_DEBUG_PRINTLN("Tracker: giving up, no ACK after %d attempts", (uint32_t)_tracker_send.attempt);
+    _tracker_send.attempt = TRACKER_SEND_IDLE;
+    return;
+  }
+
+  ContactInfo* companion = findHomeCompanion();
+  if (companion == NULL) {
+    _tracker_send.attempt = TRACKER_SEND_IDLE;
+    return;
+  }
+
+  // two unanswered attempts on the stored path -> assume it went stale,
+  // flood the remaining attempts so the companion returns a fresh path
+  if (_tracker_send.attempt == 2 && companion->out_path_len != OUT_PATH_UNKNOWN) {
+    MESH_DEBUG_PRINTLN("Tracker: 2 attempts unanswered, resetting path");
+    resetPathTo(*companion);
+  }
+
+  uint32_t expected_ack = 0, est_timeout = 0;
+  int result = sendMessage(*companion, _tracker_send.timestamp, _tracker_send.attempt,
+                           _tracker_send.text, expected_ack, est_timeout);
+  if (result == MSG_SEND_FAILED) {
+    _tracker_send.attempt = TRACKER_SEND_IDLE;
+    return;
+  }
+  MESH_DEBUG_PRINTLN("Tracker: attempt %d sent %s", (uint32_t)_tracker_send.attempt,
+                     result == MSG_SEND_SENT_DIRECT ? "DIRECT" : "FLOOD");
+  _tracker_send.expected_acks[_tracker_send.attempt] = expected_ack;
+  _tracker_send.attempt++;
+  _tracker_send.send_expiry = futureMillis(est_timeout + TRACKER_ACK_MARGIN_MILLIS);
+}
+
+bool MyMesh::checkTrackerAck(const uint8_t* data) {
+  if (_tracker_send.attempt == TRACKER_SEND_IDLE) return false;
+  for (int i = 0; i < TRACKER_MAX_ATTEMPTS; i++) {
+    if (_tracker_send.expected_acks[i] != 0 &&
+        memcmp(data, &_tracker_send.expected_acks[i], 4) == 0) {
+      MESH_DEBUG_PRINTLN("Tracker: beacon ACKed (attempt %d)", (uint32_t)i);
+      _tracker_send.attempt = TRACKER_SEND_IDLE;
+      _tracker_moved = false;   // current out_path verified good
+      return true;
+    }
+  }
+  return false;
+}
+
+#endif  // ENV_INCLUDE_GPS
 
 void MyMesh::sendFloodScoped(const TransportKey& scope, mesh::Packet* pkt, uint32_t delay_millis) {
   if (scope.isNull()) {
@@ -866,6 +983,9 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _next_tracker_beacon = 0;
   _last_motion_beacon = 0;
   _debug_beacon_timer = 0;
+  memset(&_tracker_send, 0, sizeof(_tracker_send));
+  _tracker_send.attempt = 0xFF;   // idle
+  _tracker_moved = false;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -2264,31 +2384,19 @@ void MyMesh::loop() {
     _next_tracker_beacon = millis() + (unsigned long)_prefs.gps_interval * 1000UL;
     auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
     if (pkt) sendFlood(pkt);
-    { ChannelDetails ch;
-      if (getChannel(0, ch) && ch.name[0] != 0) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "{\"type\":\"interval\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u}",
-                 sensors.node_lat, sensors.node_lon, sensors.node_altitude, board.getBattMilliVolts());
-        sendGroupMessage((uint32_t)(millis()/1000), ch.channel, _prefs.node_name, msg, strlen(msg));
-      }
-    }
+    sendTrackerBeacon("interval", false);
   }
 
   // Motion-triggered beacon: max once every 5 min to save battery.
   if (_prefs.gps_enabled && sensors.hasMotion()) {
     sensors.clearMotion();
+    _tracker_moved = true;   // stored out_path may now be stale
     if (millisHasNowPassed(_last_motion_beacon) &&
         (sensors.node_lat != 0.0 || sensors.node_lon != 0.0)) {
       _last_motion_beacon = millis() + 5UL * 60UL * 1000UL;
       auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
       if (pkt) sendFlood(pkt);
-      ChannelDetails ch;
-      if (getChannel(0, ch) && ch.name[0] != 0) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "{\"type\":\"motion\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u}",
-                 sensors.node_lat, sensors.node_lon, sensors.node_altitude, board.getBattMilliVolts());
-        sendGroupMessage((uint32_t)(millis()/1000), ch.channel, _prefs.node_name, msg, strlen(msg));
-      }
+      sendTrackerBeacon("motion", false);
     }
   }
 
@@ -2299,15 +2407,10 @@ void MyMesh::loop() {
       auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
       if (pkt) sendFlood(pkt);
     }
-    ChannelDetails ch;
-    if (getChannel(0, ch) && ch.name[0] != 0) {
-      char msg[128];
-      snprintf(msg, sizeof(msg), "{\"type\":\"debug\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u,\"gps\":%d,\"int\":%u}",
-               sensors.node_lat, sensors.node_lon, sensors.node_altitude,
-               board.getBattMilliVolts(), (int)_prefs.gps_enabled, _prefs.gps_interval);
-      sendGroupMessage((uint32_t)(millis()/1000), ch.channel, _prefs.node_name, msg, strlen(msg));
-    }
+    sendTrackerBeacon("debug", true);
   }
+
+  serviceTrackerSend();
 #endif
 
   // is there are pending dirty contacts write needed?
