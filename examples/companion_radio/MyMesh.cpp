@@ -504,6 +504,215 @@ ContactInfo* MyMesh::findHomeCompanion() {
 #define TRACKER_ACK_MARGIN_MILLIS   3000
 #define TRACKER_DIST_THRESHOLD_M    300.0
 #define TRACKER_DIST_SPACING_MILLIS (2UL * 60UL * 1000UL)
+// after a beacon exhausts all attempts we are probably out of coverage: back off
+// the distance trigger so we don't burn battery re-flooding every 2 minutes
+#define TRACKER_FAIL_COOLDOWN_MILLIS (10UL * 60UL * 1000UL)
+
+// how stale a cached advert may be before its reversed path is no longer a
+// plausible description of where we are now
+#define TRACKER_ADVERT_MAX_AGE_SECS (2UL * 60UL * 60UL)
+// displacement past which we stop trying direct routes and just flood (see below)
+#define TRACKER_FAR_THRESHOLD_M     2000.0
+
+// Straight-line distance from the last ACK-confirmed position in metres, or -1 when
+// there is no confirmed position or no fix yet. Equirectangular approximation -- at
+// these distances its error is far below the thresholds it feeds.
+double MyMesh::metresFromLastAck() const {
+  if (_last_beacon_lat == 0.0 && _last_beacon_lon == 0.0) return -1.0;
+  if (sensors.node_lat == 0.0 && sensors.node_lon == 0.0) return -1.0;
+  double dy = (sensors.node_lat - _last_beacon_lat) * 111320.0;
+  double dx = (sensors.node_lon - _last_beacon_lon) * 111320.0 * cos(sensors.node_lat * PI / 180.0);
+  return sqrt(dx*dx + dy*dy);
+}
+
+// out_path_len packs hop count in bits 0..5 and (hash_size - 1) in bits 6..7
+#define PATH_HOP_COUNT(len)         ((len) & 63)
+#define PATH_HASH_SIZE(len)         (((len) >> 6) + 1)
+#define PATH_LEN(count, hash_size)  (uint8_t)((((hash_size) - 1) << 6) | (count))
+
+// Install the build-time anchor hop, if one was configured. A hop is identified in a
+// path by the leading bytes of its public key (see Identity::copyHashTo), and how many
+// bytes is decided by path_hash_mode, so take only as many as the current mode uses.
+void MyMesh::seedAnchorHop() {
+#ifdef TRACKER_ANCHOR_HOP_HEX
+  const char* hex = TRACKER_ANCHOR_HOP_HEX;
+  uint8_t sz = _prefs.path_hash_mode + 1;
+  if (sz > MAX_PATH_HASH_SIZE) sz = MAX_PATH_HASH_SIZE;
+  if (strlen(hex) < (size_t)sz * 2) {
+    MESH_DEBUG_PRINTLN("Tracker: TRACKER_ANCHOR_HOP_HEX needs %d hex digits", (uint32_t)(sz * 2));
+    return;
+  }
+  uint8_t hop[MAX_PATH_HASH_SIZE];
+  for (uint8_t i = 0; i < sz; i++) {
+    unsigned int b;
+    if (sscanf(&hex[i * 2], "%2x", &b) != 1) {
+      MESH_DEBUG_PRINTLN("Tracker: TRACKER_ANCHOR_HOP_HEX is not valid hex");
+      return;
+    }
+    hop[i] = (uint8_t) b;
+  }
+  memcpy(_anchor_hop, hop, sz);
+  _anchor_hop_size = sz;
+  MESH_DEBUG_PRINTLN("Tracker: anchor hop seeded from build flag (%02X, %d bytes)",
+                     (uint32_t)_anchor_hop[0], (uint32_t)sz);
+#endif
+}
+
+// Remember the last hop of a path that reached the companion. Paths are consumed
+// front-first, so the tail is the hop nearest the companion -- for a tracker whose
+// home repeater is fixed, that entry is stable no matter where we roam.
+void MyMesh::learnAnchorHop(const ContactInfo& companion) {
+  if (companion.out_path_len == OUT_PATH_UNKNOWN) return;
+  uint8_t n = PATH_HOP_COUNT(companion.out_path_len);
+  uint8_t sz = PATH_HASH_SIZE(companion.out_path_len);
+  if (n == 0 || sz > MAX_PATH_HASH_SIZE) return;   // zero-hop: no repeater involved
+
+  if (_anchor_hop_size != sz || memcmp(_anchor_hop, &companion.out_path[(n - 1) * sz], sz) != 0) {
+    memcpy(_anchor_hop, &companion.out_path[(n - 1) * sz], sz);
+    _anchor_hop_size = sz;
+    MESH_DEBUG_PRINTLN("Tracker: anchor hop learned (%02X, %d bytes)", (uint32_t)_anchor_hop[0], (uint32_t)sz);
+  }
+}
+
+// Look up the newest cached advert from `key_prefix` and reverse its inbound path
+// into our sending direction. onDiscoveredContact() stores packet->path, which is
+// the route the advert took *to* us -- traversal order of that packet, so first
+// forwarder after the originator first. To send back along it we need the opposite
+// order. (Contrast the path-return route stored in out_path, which is used as-is:
+// the packet that accumulated it was already travelling our way.)
+bool MyMesh::reverseAdvertPath(const uint8_t* key_prefix, uint8_t key_len,
+                               uint8_t* dest, uint8_t& dest_len) {
+  const AdvertPath* best = NULL;
+  for (int i = 0; i < ADVERT_PATH_TABLE_SIZE; i++) {
+    const AdvertPath* p = &advert_paths[i];
+    if (p->recv_timestamp == 0) continue;
+    if (memcmp(p->pubkey_prefix, key_prefix, key_len) != 0) continue;
+    if (best == NULL || p->recv_timestamp > best->recv_timestamp) best = p;
+  }
+  if (best == NULL) return false;
+
+  uint32_t now = getRTCClock()->getCurrentTime();
+  if (now > best->recv_timestamp + TRACKER_ADVERT_MAX_AGE_SECS) {
+    MESH_DEBUG_PRINTLN("Tracker: cached advert path too old, ignoring");
+    return false;
+  }
+
+  uint8_t n = PATH_HOP_COUNT(best->path_len);
+  uint8_t sz = PATH_HASH_SIZE(best->path_len);
+  if (sz > MAX_PATH_HASH_SIZE || n * sz > MAX_PATH_SIZE) return false;
+
+  for (uint8_t i = 0; i < n; i++) {
+    memcpy(&dest[i * sz], &best->path[(n - 1 - i) * sz], sz);
+  }
+  dest_len = PATH_LEN(n, sz);
+  return true;
+}
+
+// Build a route candidate from passively-heard adverts. This is the one that helps
+// when roaming: the stored out_path was learned wherever we last got an ACK, but an
+// advert heard *here* describes a route that works from *here*, and costs no airtime.
+void MyMesh::buildAdvertCandidate() {
+  _advert_path_len = OUT_PATH_UNKNOWN;
+
+  // Best case: the companion's own advert. Reversing it gives the whole route, and
+  // its 6-byte key prefix makes the table lookup unambiguous.
+  const uint8_t ha_companion_key[6] = {0x19, 0xa8, 0x09, 0x95, 0xd2, 0x32};
+  if (reverseAdvertPath(ha_companion_key, sizeof(ha_companion_key), _advert_path, _advert_path_len)) {
+    MESH_DEBUG_PRINTLN("Tracker: candidate from companion advert (%d hops)",
+                       (uint32_t)PATH_HOP_COUNT(_advert_path_len));
+    dedupeAdvertCandidate();
+    return;
+  }
+
+  // Otherwise go via the anchor: repeaters advertise more often than the companion,
+  // so reverse the route the home repeater's advert took and append the repeater
+  // itself, since the companion sits one hop behind it.
+  if (_anchor_hop_size == 0) return;
+  uint8_t path[MAX_PATH_SIZE], len = OUT_PATH_UNKNOWN;
+  // NOTE: matched on the path hash only (1 byte in the default mode), so a collision
+  // with another node is possible; a wrong guess just fails to ACK and we move on.
+  if (!reverseAdvertPath(_anchor_hop, _anchor_hop_size, path, len)) return;
+
+  uint8_t n = PATH_HOP_COUNT(len);
+  uint8_t sz = PATH_HASH_SIZE(len);
+  if (sz > _anchor_hop_size) return;              // can't pad the anchor out to width
+  if ((n + 1) * sz > MAX_PATH_SIZE) return;
+
+  memcpy(_advert_path, path, n * sz);
+  memcpy(&_advert_path[n * sz], _anchor_hop, sz);  // append the final hop home
+  _advert_path_len = PATH_LEN(n + 1, sz);
+  MESH_DEBUG_PRINTLN("Tracker: candidate from anchor advert (%d hops)", (uint32_t)(n + 1));
+  dedupeAdvertCandidate();
+}
+
+// Drop the advert candidate when it duplicates another slot -- it would otherwise
+// spend a retry re-sending an identical packet down an identical route. This happens
+// routinely: an advert heard direct from the home repeater reverses to just [anchor].
+void MyMesh::dedupeAdvertCandidate() {
+  if (_advert_path_len == OUT_PATH_UNKNOWN) return;
+  uint8_t bytes = PATH_HOP_COUNT(_advert_path_len) * PATH_HASH_SIZE(_advert_path_len);
+
+  if (_advert_path_len == _base_path_len && memcmp(_advert_path, _base_path, bytes) == 0) {
+    MESH_DEBUG_PRINTLN("Tracker: advert candidate same as stored path, dropping");
+    _advert_path_len = OUT_PATH_UNKNOWN;
+    return;
+  }
+  if (_anchor_hop_size > 0 && _advert_path_len == PATH_LEN(1, _anchor_hop_size)
+      && memcmp(_advert_path, _anchor_hop, _anchor_hop_size) == 0) {
+    MESH_DEBUG_PRINTLN("Tracker: advert candidate same as anchor hop, dropping");
+    _advert_path_len = OUT_PATH_UNKNOWN;
+  }
+}
+
+// Ordered route candidates tried before falling back to a flood:
+//   0  the stored out_path             -- usually right, free when it is
+//   1  reversed advert path            -- fresh, and derived from where we are now
+//   2  single hop to the anchor        -- the tail that never changes
+// A flood follows, which is what actually repairs out_path for next time.
+#define TRACKER_SLOT_STORED   0
+#define TRACKER_SLOT_ADVERT   1
+#define TRACKER_SLOT_ANCHOR   2
+
+uint8_t MyMesh::countTrackerPathCandidates() const {
+  uint8_t n = 0;
+  if (_base_path_len != OUT_PATH_UNKNOWN && PATH_HOP_COUNT(_base_path_len) > 0) n++;
+  if (_advert_path_len != OUT_PATH_UNKNOWN && PATH_HOP_COUNT(_advert_path_len) > 0) n++;
+  if (_anchor_hop_size > 0) n++;
+  return n;
+}
+
+// Point companion.out_path at the n'th available candidate, or reset it to flood.
+void MyMesh::applyTrackerPathCandidate(ContactInfo& companion, uint8_t attempt) {
+  uint8_t slot = 0;
+  for (uint8_t which = 0; which <= TRACKER_SLOT_ANCHOR; which++) {
+    const uint8_t* src = NULL;
+    uint8_t len = 0;
+    const char* label = "";
+
+    if (which == TRACKER_SLOT_STORED
+        && _base_path_len != OUT_PATH_UNKNOWN && PATH_HOP_COUNT(_base_path_len) > 0) {
+      src = _base_path; len = _base_path_len; label = "stored path";
+    } else if (which == TRACKER_SLOT_ADVERT
+        && _advert_path_len != OUT_PATH_UNKNOWN && PATH_HOP_COUNT(_advert_path_len) > 0) {
+      src = _advert_path; len = _advert_path_len; label = "advert-derived path";
+    } else if (which == TRACKER_SLOT_ANCHOR && _anchor_hop_size > 0) {
+      src = _anchor_hop; len = PATH_LEN(1, _anchor_hop_size); label = "anchor hop";
+    }
+    if (src == NULL) continue;
+
+    if (slot == attempt) {
+      companion.out_path_len = len;
+      memcpy(companion.out_path, src, PATH_HOP_COUNT(len) * PATH_HASH_SIZE(len));
+      MESH_DEBUG_PRINTLN("Tracker: attempt %d -> %s (%d hops)", (uint32_t)attempt, label,
+                         (uint32_t)PATH_HOP_COUNT(len));
+      return;
+    }
+    slot++;
+  }
+
+  MESH_DEBUG_PRINTLN("Tracker: attempt %d -> flood", (uint32_t)attempt);
+  companion.out_path_len = OUT_PATH_UNKNOWN;
+}
 
 void MyMesh::buildTrackerJson(char* buf, size_t buf_len, const char* event, bool debug_info) {
   uint32_t now = getRTCClock()->getCurrentTime();
@@ -538,12 +747,24 @@ void MyMesh::sendTrackerBeacon(const char* event, bool debug_info) {
   // debug beacons are low priority: never preempt an in-flight interval/motion send
   if (debug_info && _tracker_send.attempt != TRACKER_SEND_IDLE) return;
 
-  // motion since last ACKed beacon means the stored path was learned somewhere
-  // else -- discard it so this send goes flood and brings back a fresh path
-  if (_tracker_moved && companion->out_path_len != OUT_PATH_UNKNOWN) {
-    MESH_DEBUG_PRINTLN("Tracker: moved since last ACK, resetting path");
-    resetPathTo(*companion);
+  // Snapshot the stored path -- serviceTrackerSend() substitutes candidates into
+  // companion->out_path as it retries, so this is the reference to derive them from.
+  // We always start from the full path: the accelerometer fires on being jostled,
+  // which says nothing about whether the route still holds, and a no-ACK is the
+  // only trustworthy evidence that it doesn't. The ladder handles that.
+  _base_path_len = companion->out_path_len;
+  if (_base_path_len != OUT_PATH_UNKNOWN) {
+    uint8_t sz = PATH_HASH_SIZE(_base_path_len);
+    uint8_t n = PATH_HOP_COUNT(_base_path_len);
+    if (sz <= MAX_PATH_HASH_SIZE && n * sz <= MAX_PATH_SIZE) {
+      memcpy(_base_path, companion->out_path, n * sz);
+      learnAnchorHop(*companion);
+    } else {
+      _base_path_len = OUT_PATH_UNKNOWN;   // malformed, don't trust it
+    }
   }
+
+  buildAdvertCandidate();   // needs the anchor, so run after learnAnchorHop() above
 
   strncpy(_tracker_send.event, event, sizeof(_tracker_send.event) - 1);
   _tracker_send.event[sizeof(_tracker_send.event) - 1] = 0;
@@ -551,7 +772,25 @@ void MyMesh::sendTrackerBeacon(const char* event, bool debug_info) {
   _tracker_send.timestamp = getRTCClock()->getCurrentTimeUnique();
   memset(_tracker_send.expected_acks, 0, sizeof(_tracker_send.expected_acks));
   _tracker_send.attempt = 0;
-  _tracker_send.max_attempts = debug_info ? 2 : TRACKER_MAX_ATTEMPTS;
+  _tracker_send.num_direct = countTrackerPathCandidates();
+
+  // Well away from where we were last confirmed, the companion's path back to *us*
+  // is stale for the same reason ours is stale: we moved and it has not noticed. Its
+  // ACK goes out via sendAckTo(), which uses that stored out_path, so a direct send
+  // that genuinely arrives still produces no ACK we can hear. Only a flood fixes both
+  // directions -- the reply comes back as a path-return carrying the ACK. So past this
+  // distance the direct candidates are not worth their airtime; go straight to flood.
+  double moved = metresFromLastAck();
+  if (moved >= TRACKER_FAR_THRESHOLD_M && _tracker_send.num_direct > 0) {
+    MESH_DEBUG_PRINTLN("Tracker: %d m from last ACK, skipping direct candidates",
+                       (uint32_t)moved);
+    _tracker_send.num_direct = 0;
+  }
+
+  // one attempt per direct candidate, plus a couple of floods to recover the path
+  uint8_t budget = _tracker_send.num_direct + 2;
+  if (budget > TRACKER_MAX_ATTEMPTS) budget = TRACKER_MAX_ATTEMPTS;
+  _tracker_send.max_attempts = debug_info ? 2 : budget;
   _tracker_send.send_expiry = 0;   // send on next serviceTrackerSend()
 }
 
@@ -562,6 +801,10 @@ void MyMesh::serviceTrackerSend() {
   if (_tracker_send.attempt >= _tracker_send.max_attempts) {  // all attempts unanswered
     MESH_DEBUG_PRINTLN("Tracker: giving up, no ACK after %d attempts", (uint32_t)_tracker_send.attempt);
     _tracker_send.attempt = TRACKER_SEND_IDLE;
+    // probably out of coverage: don't let the distance trigger retry immediately.
+    // _last_beacon_lat/lon stay put, so once the cooldown expires we resend from
+    // wherever we are, rather than treating the failed position as delivered.
+    _next_distance_check = futureMillis(TRACKER_FAIL_COOLDOWN_MILLIS);
     return;
   }
 
@@ -571,12 +814,7 @@ void MyMesh::serviceTrackerSend() {
     return;
   }
 
-  // two unanswered attempts on the stored path -> assume it went stale,
-  // flood the remaining attempts so the companion returns a fresh path
-  if (_tracker_send.attempt == 2 && companion->out_path_len != OUT_PATH_UNKNOWN) {
-    MESH_DEBUG_PRINTLN("Tracker: 2 attempts unanswered, resetting path");
-    resetPathTo(*companion);
-  }
+  applyTrackerPathCandidate(*companion, _tracker_send.attempt);
 
   // rebuild the JSON each attempt so retries carry current coordinates
   char json[MAX_TEXT_LEN + 1];
@@ -591,8 +829,9 @@ void MyMesh::serviceTrackerSend() {
   }
   MESH_DEBUG_PRINTLN("Tracker: attempt %d sent %s", (uint32_t)_tracker_send.attempt,
                      result == MSG_SEND_SENT_DIRECT ? "DIRECT" : "FLOOD");
-  _last_beacon_lat = sensors.node_lat;
-  _last_beacon_lon = sensors.node_lon;
+  // remember what we put on the air; only committed to _last_beacon_* once ACKed
+  _sent_beacon_lat = sensors.node_lat;
+  _sent_beacon_lon = sensors.node_lon;
   _tracker_send.expected_acks[_tracker_send.attempt] = expected_ack;
   _tracker_send.attempt++;
   _tracker_send.send_expiry = futureMillis(est_timeout + TRACKER_ACK_MARGIN_MILLIS);
@@ -605,7 +844,19 @@ bool MyMesh::checkTrackerAck(const uint8_t* data) {
         memcmp(data, &_tracker_send.expected_acks[i], 4) == 0) {
       MESH_DEBUG_PRINTLN("Tracker: beacon ACKed (attempt %d)", (uint32_t)i);
       _tracker_send.attempt = TRACKER_SEND_IDLE;
-      _tracker_moved = false;   // current out_path verified good
+
+      // the position is only confirmed delivered now -- this is what the distance
+      // trigger measures against, so a lost beacon stays pending instead of being
+      // silently written off as sent
+      _last_beacon_lat = _sent_beacon_lat;
+      _last_beacon_lon = _sent_beacon_lon;
+
+      // whichever candidate won is now the contact's path; keep it (and its tail)
+      ContactInfo* companion = findHomeCompanion();
+      if (companion) {
+        learnAnchorHop(*companion);
+        dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+      }
       return true;
     }
   }
@@ -999,9 +1250,13 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _debug_beacon_timer = 0;
   memset(&_tracker_send, 0, sizeof(_tracker_send));
   _tracker_send.attempt = 0xFF;   // idle
-  _tracker_moved = false;
   _last_beacon_lat = _last_beacon_lon = 0;
+  _sent_beacon_lat = _sent_beacon_lon = 0;
   _next_distance_check = 0;
+  _anchor_hop_size = 0;
+  memset(_anchor_hop, 0, sizeof(_anchor_hop));
+  _base_path_len = 0xFF;     // OUT_PATH_UNKNOWN
+  _advert_path_len = 0xFF;   // OUT_PATH_UNKNOWN
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;
@@ -1086,12 +1341,14 @@ void MyMesh::begin(bool has_display) {
   }
 
 #if ENV_INCLUDE_GPS == 1
+  seedAnchorHop();   // after prefs are loaded, so path_hash_mode is known
   // Arm the tracker beacon timer; wait one full interval before first beacon
   // so GPS has time to acquire a fix after boot.
   if (_prefs.gps_enabled && _prefs.gps_interval > 0)
     _next_tracker_beacon = millis() + (unsigned long)_prefs.gps_interval * 1000UL;
-  // Debug beacon: flood position advert every 5 min regardless of gps_interval setting.
-  _debug_beacon_timer = millis() + 5UL * 60UL * 1000UL;
+#if TRACKER_DEBUG_BEACON_MINS > 0
+  _debug_beacon_timer = millis() + TRACKER_DEBUG_BEACON_MINS * 60UL * 1000UL;
+#endif
 #endif
 
 #ifdef BLE_PIN_CODE // 123456 by default
@@ -1974,7 +2231,7 @@ void MyMesh::handleCmdFrame(size_t len) {
         } else if (strcmp(sp, "gps_interval") == 0) {
           uint32_t interval_seconds = atoi(np);
           if (interval_seconds > 0)
-            interval_seconds = constrain(interval_seconds, 60, 3600);  // 1 min..1 hour
+            interval_seconds = constrain(interval_seconds, GPS_INTERVAL_MIN_SECS, GPS_INTERVAL_MAX_SECS);
           _prefs.gps_interval = interval_seconds;
           // Re-arm the tracker beacon timer with the new interval.
           if (_prefs.gps_enabled && _prefs.gps_interval > 0)
@@ -2406,7 +2663,6 @@ void MyMesh::loop() {
   // Motion-triggered beacon: max once every 5 min to save battery.
   if (_prefs.gps_enabled && sensors.hasMotion()) {
     sensors.clearMotion();
-    _tracker_moved = true;   // stored out_path may now be stale
     if (millisHasNowPassed(_last_motion_beacon) &&
         (sensors.node_lat != 0.0 || sensors.node_lon != 0.0)) {
       _last_motion_beacon = millis() + 5UL * 60UL * 1000UL;
@@ -2416,28 +2672,28 @@ void MyMesh::loop() {
     }
   }
 
-  // Debug beacon: every 5 min — always fires so we can see device is alive even without GPS fix.
+#if TRACKER_DEBUG_BEACON_MINS > 0
+  // Bring-up aid: fires on a fixed timer whether or not there is a GPS fix, so the
+  // device can be seen to be alive. Off unless TRACKER_DEBUG_BEACON_MINS is set.
   if (_debug_beacon_timer > 0 && millisHasNowPassed(_debug_beacon_timer)) {
-    _debug_beacon_timer = millis() + 5UL * 60UL * 1000UL;
+    _debug_beacon_timer = millis() + TRACKER_DEBUG_BEACON_MINS * 60UL * 1000UL;
     if (sensors.node_lat != 0.0 || sensors.node_lon != 0.0) {
       auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
       if (pkt) sendFlood(pkt);
     }
     sendTrackerBeacon("debug", true);
   }
+#endif
 
-  // Distance-triggered beacon: moved > ~300 m since last transmitted position,
+  // Distance-triggered beacon: moved > ~300 m since the last *delivered* position,
   // min 2 min spacing. No advert here -- the message itself carries the position.
-  if (_prefs.gps_enabled && millisHasNowPassed(_next_distance_check)) {
+  // Skipped while a beacon is in flight so it can't preempt one mid-retry.
+  if (_prefs.gps_enabled && _tracker_send.attempt == TRACKER_SEND_IDLE
+      && millisHasNowPassed(_next_distance_check)) {
     _next_distance_check = millis() + 5000UL;   // evaluate every 5s, keep FP math off the hot loop
-    if ((sensors.node_lat != 0.0 || sensors.node_lon != 0.0) &&
-        (_last_beacon_lat != 0.0 || _last_beacon_lon != 0.0)) {
-      double dy = (sensors.node_lat - _last_beacon_lat) * 111320.0;
-      double dx = (sensors.node_lon - _last_beacon_lon) * 111320.0 * cos(sensors.node_lat * PI / 180.0);
-      if (dx*dx + dy*dy >= TRACKER_DIST_THRESHOLD_M * TRACKER_DIST_THRESHOLD_M) {
-        _next_distance_check = millis() + TRACKER_DIST_SPACING_MILLIS;
-        sendTrackerBeacon("distance", false);
-      }
+    if (metresFromLastAck() >= TRACKER_DIST_THRESHOLD_M) {
+      _next_distance_check = millis() + TRACKER_DIST_SPACING_MILLIS;
+      sendTrackerBeacon("distance", false);
     }
   }
 

@@ -36,6 +36,33 @@
 
 /* ---------------------------------- CONFIGURATION ------------------------------------- */
 
+// largest per-hop hash width the path_len encoding can express: (path_len >> 6) + 1
+#define MAX_PATH_HASH_SIZE   4
+
+// Known final hop into the tracker's companion -- the fixed repeater at home, which
+// is the one entry of every out_path that does not change as the tracker roams.
+// Set it to the leading bytes of that repeater's public key, as hex; only the first
+// (path_hash_mode + 1) bytes are used, so supplying 4 bytes covers every mode:
+//   -D TRACKER_ANCHOR_HOP_HEX='"3fa2c104"'
+// Optional -- when unset the anchor is learned from the first ACKed beacon instead.
+// Setting it only closes the gap after a reboot, before anything has been learned.
+//#define TRACKER_ANCHOR_HOP_HEX "3fa2c104"
+
+// Tracker debug beacon interval in minutes; 0 disables it. Off by default -- it
+// transmits unconditionally (even with no GPS fix) and is only useful for bring-up.
+#ifndef TRACKER_DEBUG_BEACON_MINS
+#define TRACKER_DEBUG_BEACON_MINS 0
+#endif
+
+// bounds for the "gps_interval" setting (a variant's target.h may already define
+// these, so that its SensorManager clamps identically to what we store in prefs)
+#ifndef GPS_INTERVAL_MIN_SECS
+#define GPS_INTERVAL_MIN_SECS 60
+#endif
+#ifndef GPS_INTERVAL_MAX_SECS
+#define GPS_INTERVAL_MAX_SECS 3600
+#endif
+
 #ifndef LORA_FREQ
 #define LORA_FREQ 915.0
 #endif
@@ -207,6 +234,14 @@ private:
   void sendTrackerBeacon(const char* event, bool debug_info);
   void serviceTrackerSend();
   bool checkTrackerAck(const uint8_t* data);
+  double metresFromLastAck() const;
+  void seedAnchorHop();
+  void learnAnchorHop(const ContactInfo& companion);
+  bool reverseAdvertPath(const uint8_t* key_prefix, uint8_t key_len, uint8_t* dest, uint8_t& dest_len);
+  void buildAdvertCandidate();
+  void dedupeAdvertCandidate();
+  uint8_t countTrackerPathCandidates() const;
+  void applyTrackerPathCandidate(ContactInfo& companion, uint8_t attempt);
 
   DataStore* _store;
   NodePrefs _prefs;
@@ -243,12 +278,25 @@ private:
     unsigned long send_expiry;
     uint8_t attempt;       // next attempt to send (0..3), 0xFF = idle
     uint8_t max_attempts;
+    uint8_t num_direct;    // leading attempts that use a direct path candidate
     bool debug_info;
   };
   TrackerSend _tracker_send;
-  bool _tracker_moved;     // motion since last ACKed beacon => out_path likely stale
-  double _last_beacon_lat, _last_beacon_lon;   // position last transmitted
+  double _last_beacon_lat, _last_beacon_lon;   // position of last ACKed beacon
+  double _sent_beacon_lat, _sent_beacon_lon;   // position of the send now in flight
   unsigned long _next_distance_check;
+
+  // The final hop into the companion is a fixed repeater (roof antenna), so it is
+  // the one element of every out_path that survives us moving. Cached so a lost
+  // path can be retried as a known one-hop route instead of going straight to flood.
+  uint8_t _anchor_hop[MAX_PATH_HASH_SIZE];
+  uint8_t _anchor_hop_size;    // bytes per hash entry, 0 = not known yet
+  // out_path as stored before we started substituting candidates into it
+  uint8_t _base_path[MAX_PATH_SIZE];
+  uint8_t _base_path_len;
+  // route derived from a recently heard advert, reversed into our sending direction
+  uint8_t _advert_path[MAX_PATH_SIZE];
+  uint8_t _advert_path_len;
 
   TransportKey send_scope;
 

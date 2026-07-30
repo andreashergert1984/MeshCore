@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <Wire.h>
+#include <math.h>
 #include "t1000e_sensors.h"
 #include "target.h"
 #include <helpers/sensors/MicroNMEALocationProvider.h>
@@ -223,28 +224,63 @@ void T1000SensorManager::loop() {
   }
 
 #ifdef HAS_QMA6100P
-  // Poll accelerometer every 250ms; detect motion by comparing consecutive readings.
-  static long next_accel_poll = 0;
-  static int16_t last_x = 0, last_y = 0, last_z = 0;
-  static bool accel_baseline_set = false;
-
-  if (accel_ok && millis() > next_accel_poll) {
-    next_accel_poll = millis() + 250;
-    int16_t x, y, z;
-    if (qma_read_xyz(x, y, z)) {
-      if (accel_baseline_set) {
-        // At ±2g / 14-bit: 1g = 4096 counts. Threshold ~0.1g = 410 counts.
-        int16_t dx = x - last_x, dy = y - last_y, dz = z - last_z;
-        if (abs(dx) > 410 || abs(dy) > 410 || abs(dz) > 410) {
-          motion_detected = true;
-        }
-      }
-      last_x = x; last_y = y; last_z = z;
-      accel_baseline_set = true;
-    }
-  }
+  poll_accel();
 #endif
 }
+
+#ifdef HAS_QMA6100P
+
+// At +/-2g over 14 bits, 1g = 4096 counts.
+#define ACCEL_THRESHOLD       410     // ~0.1g deviation from the resting magnitude
+#define ACCEL_POLL_MILLIS     250
+#define ACCEL_CONFIRM_SAMPLES 2       // consecutive hits needed, rejects single glitches
+#define ACCEL_REF_DIVISOR     32      // reference tracks at 1/32 per sample (~8s settle)
+
+// Motion is inferred from the *magnitude* of the acceleration vector rather than
+// per-axis deltas against the immediately preceding sample. Comparing consecutive
+// samples only fires on jerk, so it misses sustained movement and is fooled by
+// re-orientation; magnitude against a slowly-adapting reference stays triggered
+// while the device is genuinely being carried and ignores slow thermal drift.
+//
+// Note this cannot detect constant-velocity travel -- no accelerometer can. It
+// keys off the vibration and jostling that accompany real movement.
+void T1000SensorManager::poll_accel() {
+  if (!accel_ok) return;
+  if ((long)(millis() - _next_accel_poll) < 0) return;   // wrap-safe compare
+  _next_accel_poll = millis() + ACCEL_POLL_MILLIS;
+
+  int16_t x, y, z;
+  if (!qma_read_xyz(x, y, z)) return;
+
+  // work on the vector magnitude, on the same linear scale as ACCEL_THRESHOLD
+  uint32_t mag = (uint32_t) sqrtf((float)x*x + (float)y*y + (float)z*z);
+
+  if (!_accel_ref_valid) {   // first sample after power-up: seed, don't judge
+    _accel_ref_mag = mag;
+    _accel_ref_valid = true;
+    return;
+  }
+
+  uint32_t deviation = (mag > _accel_ref_mag) ? (mag - _accel_ref_mag)
+                                             : (_accel_ref_mag - mag);
+  if (deviation > ACCEL_THRESHOLD) {
+    if (_accel_active < ACCEL_CONFIRM_SAMPLES) _accel_active++;
+    if (_accel_active >= ACCEL_CONFIRM_SAMPLES) motion_detected = true;
+  } else {
+    _accel_active = 0;
+  }
+
+  // Adapt the reference slowly, and only while at rest -- adapting during motion
+  // would chase the moving value and quench the detector after a second or two.
+  // Divide rather than shift: a right-shifted negative error never reaches 0 and
+  // would walk the reference downwards forever.
+  if (_accel_active == 0) {
+    int32_t err = (int32_t)mag - (int32_t)_accel_ref_mag;
+    _accel_ref_mag = (uint32_t)((int32_t)_accel_ref_mag + err / ACCEL_REF_DIVISOR);
+  }
+}
+
+#endif
 
 int T1000SensorManager::getNumSettings() const { return 2; }
 
@@ -269,7 +305,12 @@ bool T1000SensorManager::setSettingValue(const char* name, const char* value) {
     return true;
   }
   if (strcmp(name, "gps_interval") == 0) {
-    gps_interval_secs = (uint32_t)atoi(value);
+    // MyMesh applies this same clamp when mirroring the value into NodePrefs, which
+    // is what actually drives the beacon timer -- keep them identical so the value
+    // read back here is the interval really in force.
+    uint32_t secs = (uint32_t)atoi(value);
+    if (secs > 0) secs = constrain(secs, GPS_INTERVAL_MIN_SECS, GPS_INTERVAL_MAX_SECS);
+    gps_interval_secs = secs;
     return true;
   }
   return false;

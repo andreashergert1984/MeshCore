@@ -12,6 +12,11 @@
   #include "NullDisplayDriver.h"
 #endif
 
+// bounds for the "gps_interval" setting; shared with MyMesh so the value stored in
+// NodePrefs and the value reported back by the sensor manager cannot diverge
+#define GPS_INTERVAL_MIN_SECS   60
+#define GPS_INTERVAL_MAX_SECS   3600
+
 class T1000SensorManager: public SensorManager {
   bool gps_active = false;
   uint32_t gps_interval_secs = 0;
@@ -19,9 +24,16 @@ class T1000SensorManager: public SensorManager {
   bool motion_detected = false;
   LocationProvider * _nmea;
 
+  // accelerometer motion detector state
+  unsigned long _next_accel_poll = 0;
+  uint32_t _accel_ref_mag = 0;      // slow-moving reference magnitude
+  uint8_t _accel_active = 0;        // consecutive samples above threshold
+  bool _accel_ref_valid = false;
+
   void start_gps();
   void sleep_gps();
   void stop_gps();
+  void poll_accel();
 public:
   T1000SensorManager(LocationProvider &nmea): _nmea(&nmea) { }
   bool begin() override;
