@@ -47,6 +47,40 @@
 // Setting it only closes the gap after a reboot, before anything has been learned.
 //#define TRACKER_ANCHOR_HOP_HEX "3fa2c104"
 
+// Public key prefix (first 6 bytes, hex) of the companion that receives the beacons,
+// normally the Home Assistant node. Override per build:
+//   -D TRACKER_COMPANION_KEY_HEX='"19a80995d232"'
+#ifndef TRACKER_COMPANION_KEY_HEX
+#define TRACKER_COMPANION_KEY_HEX "19a80995d232"
+#endif
+#define TRACKER_COMPANION_KEY_LEN 6
+
+// Beacon body. Default is JSON. Define TRACKER_COMPACT_PAYLOAD for a CSV line that is
+// less than half the size (and so half the airtime); the receiver must then parse
+//   TRK1,<event>,<lat>,<lon>,<alt>,<batt_mv>,<time>,<slot>,<tries>,<queued>
+//#define TRACKER_COMPACT_PAYLOAD
+
+// Stationary beacons: with no motion for TRACKER_IDLE_AFTER_SECS and no displacement
+// from the last confirmed position, the interval stretches to TRACKER_IDLE_INTERVAL_SECS
+// (never shorter than gps_interval). Motion snaps it back at once.
+#ifndef TRACKER_IDLE_AFTER_SECS
+#define TRACKER_IDLE_AFTER_SECS     600
+#endif
+#ifndef TRACKER_IDLE_INTERVAL_SECS
+#define TRACKER_IDLE_INTERVAL_SECS  1800
+#endif
+
+// Positions that could not be delivered are queued (newest wins) and replayed, with
+// their original GPS time, once a beacon is ACKed again. 0 disables the queue.
+#ifndef TRACKER_BACKLOG_SIZE
+#define TRACKER_BACKLOG_SIZE        24
+#endif
+
+// Optional: force path_hash_mode at boot (0 = 1-byte hashes, 1 = 2, 2 = 3). Longer
+// hashes make the anchor-hop match collision-proof, but every repeater on the route
+// has to support them. Left unset, the user's own setting is kept.
+//#define TRACKER_PATH_HASH_MODE 1
+
 // Tracker debug beacon interval in minutes; 0 disables it. Off by default -- it
 // transmits unconditionally (even with no GPS fix) and is only useful for bring-up.
 #ifndef TRACKER_DEBUG_BEACON_MINS
@@ -267,9 +301,17 @@ private:
   void saveContacts();
   ContactInfo* findHomeCompanion();  // Find home assistant companion for tracker
   void buildTrackerJson(char* buf, size_t buf_len, const char* event, bool debug_info);
-  void sendTrackerBeacon(const char* event, bool debug_info);
+  void sendTrackerBeacon(const char* event, bool debug_info, bool backlog = false);
+  bool trackerStationary() const;
+  uint32_t trackerIntervalSecs() const;
   void serviceTrackerSend();
   bool checkTrackerAck(const uint8_t* data);
+  void trackerGiveUp();
+  void restoreBasePath(ContactInfo& companion);
+  void queueBacklog(double lat, double lon, float alt, uint16_t batt, uint32_t time);
+  void serviceTrackerBacklog();
+  bool companionKeyOk() const { return _companion_key_ok; }
+  void parseCompanionKey();
   double metresFromLastAck() const;
   void seedAnchorHop();
   void learnAnchorHop(const ContactInfo& companion);
@@ -277,7 +319,7 @@ private:
   void buildAdvertCandidate();
   void dedupeAdvertCandidate();
   uint8_t countTrackerPathCandidates() const;
-  void applyTrackerPathCandidate(ContactInfo& companion, uint8_t attempt);
+  uint8_t applyTrackerPathCandidate(ContactInfo& companion, uint8_t attempt);
 
   DataStore* _store;
   NodePrefs _prefs;
@@ -316,12 +358,40 @@ private:
     uint8_t attempt;       // next attempt to send (0..3), 0xFF = idle
     uint8_t max_attempts;
     uint8_t num_direct;    // leading attempts that use a direct path candidate
+    uint8_t slot_of[4];    // which route each attempt used (TRACKER_SLOT_*, or flood)
     bool debug_info;
+    bool is_backlog;       // replaying a queued fix rather than the live position
   };
   TrackerSend _tracker_send;
   double _last_beacon_lat, _last_beacon_lon;   // position of last ACKed beacon
   double _sent_beacon_lat, _sent_beacon_lon;   // position of the send now in flight
   unsigned long _next_distance_check;
+
+  // companion the beacons go to (see TRACKER_COMPANION_KEY_HEX)
+  uint8_t _companion_key[TRACKER_COMPANION_KEY_LEN];
+  bool _companion_key_ok;
+
+  // outcome of the last ACKed beacon, reported in the next one so the field data shows
+  // which route actually works: slot 0 stored, 1 advert, 2 anchor, 3 flood
+  uint8_t _last_slot, _last_tries;
+  unsigned long _last_motion_ms;
+
+  // fixes that could not be delivered, oldest first in a ring
+  struct TrackerFix {
+    int32_t lat_e6, lon_e6;
+    int16_t alt;
+    uint16_t batt_mv;
+    uint32_t time;
+  };
+#if TRACKER_BACKLOG_SIZE > 0
+  TrackerFix _backlog[TRACKER_BACKLOG_SIZE];
+#else
+  TrackerFix _backlog[1];
+#endif
+  uint8_t _backlog_head, _backlog_count;
+  TrackerFix _backlog_fix;           // the entry currently being replayed
+  unsigned long _backlog_next;       // earliest time to start the next replay
+  bool _backlog_blocked;             // a replay failed: wait for a live ACK first
 
   // The final hop into the companion is a fixed repeater (roof antenna), so it is
   // the one element of every out_path that survives us moving. Cached so a lost
