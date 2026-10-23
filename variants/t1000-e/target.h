@@ -31,7 +31,6 @@ class T1000SensorManager: public SensorManager {
   bool _accel_ref_valid = false;
 
   void start_gps();
-  void sleep_gps();
   void stop_gps();
   void poll_accel();
 public:
