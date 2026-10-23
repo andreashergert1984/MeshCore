@@ -183,6 +183,9 @@ public:
   void loop();
   void handleCmdFrame(size_t len);
   bool advert();
+  // LED feedback for the tracker build: GPS on with a position, and time of last ACKed beacon
+  bool trackerActive() const { return _prefs.gps_enabled && (sensors.node_lat != 0.0 || sensors.node_lon != 0.0); }
+  unsigned long trackerLastAckMillis() const { return _tracker_last_ack; }
   void enterCLIRescue();
 
   int  getRecentlyHeard(AdvertPath dest[], int max_num);
@@ -374,6 +377,7 @@ private:
   // outcome of the last ACKed beacon, reported in the next one so the field data shows
   // which route actually works: slot 0 stored, 1 advert, 2 anchor, 3 flood
   uint8_t _last_slot, _last_tries;
+  unsigned long _tracker_last_ack = 0;   // millis() of the last ACKed beacon, 0 = none yet
   unsigned long _last_motion_ms;
 
   // fixes that could not be delivered, oldest first in a ring

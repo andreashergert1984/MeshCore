@@ -962,6 +962,7 @@ bool MyMesh::checkTrackerAck(const uint8_t* data) {
         memcmp(data, &_tracker_send.expected_acks[i], 4) == 0) {
       MESH_DEBUG_PRINTLN("Tracker: beacon ACKed (attempt %d)", (uint32_t)i);
       bool was_backlog = _tracker_send.is_backlog;
+      _tracker_last_ack = millis() | 1;   // never 0
       _tracker_send.attempt = TRACKER_SEND_IDLE;
       _backlog_next = futureMillis(4000);   // pace the replay
 

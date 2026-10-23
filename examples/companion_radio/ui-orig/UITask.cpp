@@ -10,6 +10,8 @@
 #define LED_ON_MILLIS     20
 #define LED_ON_MSG_MILLIS 200
 #define LED_CYCLE_MILLIS  4000
+#define LED_GAP_MILLIS    150
+#define LED_ACK_WINDOW_MILLIS 90000
 #endif
 
 #if defined(PIN_STATUS_LED_R) && defined(PIN_STATUS_LED_G) && defined(PIN_STATUS_LED_B)
@@ -432,25 +434,34 @@ void UITask::userLedHandler() {
     }
   }
 #elif defined(PIN_STATUS_LED)
-  static int state = 0;
-  static int next_change = 0;
-  static int last_increment = 0;
+  // heartbeat every LED_CYCLE_MILLIS: 1 flash = running, 2 = GPS on with a position,
+  // 3 = a beacon was ACKed within the last LED_ACK_WINDOW_MILLIS
+  static int phase = 0;          // 0 = idle, then 2*n-1 .. 1 steps of a flash burst
+  static unsigned long next_change = 0;
+  static uint8_t flashes = 1;
+  static unsigned long burst_start = 0;
 
-  int cur_time = millis();
-  if (cur_time > next_change) {
-    if (state == 0) {
-      state = 1;
-      if (_msgcount > 0) {
-        last_increment = LED_ON_MSG_MILLIS;
-      } else {
-        last_increment = LED_ON_MILLIS;
-      }
-      next_change = cur_time + last_increment;
-    } else {
-      state = 0;
-      next_change = cur_time + LED_CYCLE_MILLIS - last_increment;
+  unsigned long cur_time = millis();
+  if ((long)(cur_time - next_change) > 0) {
+    if (phase == 0) {
+      unsigned long ack = the_mesh.trackerLastAckMillis();
+      if (ack != 0 && (cur_time - ack) < LED_ACK_WINDOW_MILLIS) flashes = 3;
+      else if (the_mesh.trackerActive()) flashes = 2;
+      else flashes = 1;
+      phase = flashes * 2;       // on/off steps
+      burst_start = cur_time;
     }
-    digitalWrite(PIN_STATUS_LED, state == LED_STATE_ON);
+    bool on = (phase % 2) == 0;
+    unsigned long on_ms = (_msgcount > 0) ? LED_ON_MSG_MILLIS : LED_ON_MILLIS;
+    phase--;
+    if (on) {
+      next_change = cur_time + on_ms;
+    } else if (phase > 0) {
+      next_change = cur_time + LED_GAP_MILLIS;
+    } else {
+      next_change = burst_start + LED_CYCLE_MILLIS;
+    }
+    digitalWrite(PIN_STATUS_LED, on == LED_STATE_ON);
   }
 #endif
 }
