@@ -858,11 +858,15 @@ void MyMesh::buildTrackerJson(char* buf, size_t buf_len, const char* event, bool
   int slot = _last_tries ? (int)_last_slot : -1;
   char graph[12];
   trackerRouteSummary(graph, sizeof(graph));
+  // "<given up>/<max fresh neighbours>/<max direct candidates>" after an outage, else empty
+  char outage[16] = "";
+  if (_outage_fails) snprintf(outage, sizeof(outage), "%u/%u/%u", (unsigned)_outage_fails,
+                              (unsigned)_outage_max_nb, (unsigned)_outage_max_direct);
 #ifdef TRACKER_COMPACT_PAYLOAD
-  // field 10 is the return-path hint (empty on floods), field 11 the graph size
-  snprintf(buf, buf_len, "TRK1,%s,%.6f,%.6f,%.0f,%u,%u,%d,%u,%u,%s,%s",
+  // field 10 is the return-path hint (empty on floods), 11 the graph size, 12 the outage report
+  snprintf(buf, buf_len, "TRK1,%s,%.6f,%.6f,%.0f,%u,%u,%d,%u,%u,%s,%s,%s",
            event, lat, lon, alt, batt, now, slot, (unsigned)_last_tries, (unsigned)_backlog_count,
-           _return_hint, graph);
+           _return_hint, graph, outage);
 #else
   if (debug_info) {
     snprintf(buf, buf_len,
@@ -926,6 +930,7 @@ void MyMesh::sendTrackerBeacon(const char* event, bool debug_info, bool backlog)
   _tracker_send.event[sizeof(_tracker_send.event) - 1] = 0;
   _tracker_send.debug_info = debug_info;
   _tracker_send.is_backlog = backlog;
+  _tracker_send.outage_reported = _outage_fails;
   _tracker_send.timestamp = getRTCClock()->getCurrentTimeUnique();
   memset(_tracker_send.expected_acks, 0, sizeof(_tracker_send.expected_acks));
   _tracker_send.attempt = 0;
@@ -1013,6 +1018,14 @@ void MyMesh::trackerGiveUp() {
   // wherever we are, rather than treating the failed position as delivered.
   _next_distance_check = futureMillis(TRACKER_FAIL_COOLDOWN_MILLIS);
 
+  if (!was_debug) {
+    int nb = _route_graph.numNeighbours(getRTCClock()->getCurrentTime(),
+                                        (int32_t)(sensors.node_lat * 1e6), (int32_t)(sensors.node_lon * 1e6));
+    if (_outage_fails < 255) _outage_fails++;
+    if (nb > _outage_max_nb) _outage_max_nb = nb > 255 ? 255 : nb;
+    if (_tracker_send.num_direct > _outage_max_direct) _outage_max_direct = _tracker_send.num_direct;
+  }
+
   if (!was_debug && (sensors.node_lat != 0.0 || sensors.node_lon != 0.0)) {
     queueBacklog(sensors.node_lat, sensors.node_lon, sensors.node_altitude,
                  board.getBattMilliVolts(), getRTCClock()->getCurrentTime());
@@ -1036,6 +1049,10 @@ bool MyMesh::checkTrackerAck(const uint8_t* data) {
         memcmp(data, &_tracker_send.expected_acks[i], 4) == 0) {
       MESH_DEBUG_PRINTLN("Tracker: beacon ACKed (attempt %d)", (uint32_t)i);
       bool was_backlog = _tracker_send.is_backlog;
+      if (_tracker_send.outage_reported) {   // the report got through: start counting afresh
+        _outage_fails = _outage_fails > _tracker_send.outage_reported ? _outage_fails - _tracker_send.outage_reported : 0;
+        if (_outage_fails == 0) _outage_max_nb = _outage_max_direct = 0;
+      }
       _tracker_last_ack = millis() | 1;   // never 0
       _tracker_send.attempt = TRACKER_SEND_IDLE;
       _backlog_next = futureMillis(4000);   // pace the replay
@@ -1532,6 +1549,7 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _advert_path_len = 0xFF;   // OUT_PATH_UNKNOWN
   _num_cand = 0;
   _return_hint[0] = 0;
+  _outage_fails = _outage_max_nb = _outage_max_direct = 0;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;

@@ -94,6 +94,9 @@ public:
   // position of a node, if any advert told us; false otherwise
   bool nodePosition(const uint8_t* hash, uint8_t hash_size, int32_t& lat_e6, int32_t& lon_e6) const;
 
+  // repeaters that currently count as heard directly by us (any hash size)
+  int numNeighbours(uint32_t now, int32_t my_lat_e6, int32_t my_lon_e6) const;
+
   int numNodes() const;
   int numEdges() const;
 

@@ -22,6 +22,9 @@
 - **Neue Felder**: TRK1 Feld 10 = Rückweg-Hinweis (`1:c7a3f2` = Hash-Breite 1, Hops ab Base; leer bei
   Flood), Feld 11 = Graphgröße `Knoten/Kanten`. JSON: `"rp"`, `"g"` (nur wenn es in 160 Zeichen passt).
 - **Neue Slot-Werte** in `slot`: 4 = Graph, 5 = Geo (0–3 unverändert).
+- **Funkstillen-Bericht** TRK1 Feld 12: `<aufgegebene Beacons>/<max. frische Nachbarn>/<max. Direktkandidaten>`, nur im ersten
+  durchkommenden Beacon nach einer Funkstille (sonst leer). `x/0/0` = nichts zu hören (Abdeckung), `x/2/3` = Repeater
+  da, Routen versucht, trotzdem kein ACK (Routing/Rückweg).
 - Nebenbei: `hasMotion()/clearMotion()` jetzt virtuell im `SensorManager` (vorher baute der Branch
   auf GPS-Boards außer T1000e nicht, z. B. Heltec V4).
 - Tests: `pio test -e native -f test_tracker_route_graph` (13 Fälle).

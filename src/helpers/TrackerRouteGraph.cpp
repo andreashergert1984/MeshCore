@@ -195,6 +195,14 @@ bool TrackerRouteGraph::nodePosition(const uint8_t* hash, uint8_t hash_size, int
   return true;
 }
 
+int TrackerRouteGraph::numNeighbours(uint32_t now, int32_t my_lat_e6, int32_t my_lon_e6) const {
+  int n = 0;
+  for (int i = 0; i < TRG_MAX_NODES; i++) {
+    if (_nodes[i].hash_size && isNeighbour(_nodes[i], now, my_lat_e6, my_lon_e6)) n++;
+  }
+  return n;
+}
+
 int TrackerRouteGraph::numNodes() const {
   int n = 0;
   for (int i = 0; i < TRG_MAX_NODES; i++) if (_nodes[i].hash_size) n++;

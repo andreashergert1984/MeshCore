@@ -140,6 +140,15 @@ TEST(TrackerRouteGraph, EvictionKeepsTableBounded) {
   EXPECT_NE(g.findRoute(&t, 1, T0 + 200, ME_LAT, ME_LON, out), TRG_NO_ROUTE);
 }
 
+TEST(TrackerRouteGraph, CountsOnlyFreshNearbyNeighbours) {
+  TrackerRouteGraph g;
+  advert(g, 0xc7, {0x10, 0x30}, T0);   // 30 heard directly
+  advert(g, 0x40, {}, T0);             // 40 heard directly (zero hop)
+  EXPECT_EQ(g.numNeighbours(T0 + 60, ME_LAT, ME_LON), 2);
+  EXPECT_EQ(g.numNeighbours(T0 + 60, ME_LAT + 27000, ME_LON), 0);   // moved 3 km
+  EXPECT_EQ(g.numNeighbours(T0 + TRG_NEIGHBOUR_MAX_AGE_SECS + 1, ME_LAT, ME_LON), 0);
+}
+
 TEST(TrackerPathHint, EncodeReversesAndParseRoundTrips) {
   uint8_t path[3] = {0x30, 0x20, 0xc7};   // as sent by the tracker
   char s[TRACKER_HINT_MAX_TEXT + 1];

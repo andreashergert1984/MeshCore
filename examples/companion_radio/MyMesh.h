@@ -391,6 +391,7 @@ private:
     uint8_t slot_of[TRACKER_MAX_ATTEMPTS];   // which route each attempt used (TRACKER_SLOT_*)
     bool debug_info;
     bool is_backlog;       // replaying a queued fix rather than the live position
+    uint8_t outage_reported;   // _outage_fails this send carries, cleared once ACKed
   };
   TrackerSend _tracker_send;
   double _last_beacon_lat, _last_beacon_lon;   // position of last ACKed beacon
@@ -449,6 +450,11 @@ private:
   // reverse of the route the current attempt uses, sent along so the companion's ACK
   // takes it back (see helpers/TrackerPathHint.h); empty for floods
   char _return_hint[TRACKER_HINT_MAX_TEXT + 1];
+  // what the live beacons that got no ACK at all had to work with; reported by the next
+  // one that gets through, so field data tells missing coverage from bad routing
+  uint8_t _outage_fails;       // beacons given up since the last report
+  uint8_t _outage_max_nb;      // most fresh neighbours heard at a give-up
+  uint8_t _outage_max_direct;  // most direct candidates available at a give-up
 
   TransportKey send_scope;
 
