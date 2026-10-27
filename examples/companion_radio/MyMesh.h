@@ -28,6 +28,8 @@
 #include <RTClib.h>
 #include <helpers/ArduinoHelpers.h>
 #include <helpers/BaseSerialInterface.h>
+#include <helpers/TrackerRouteGraph.h>
+#include <helpers/TrackerPathHint.h>
 #include <helpers/IdentityStore.h>
 #include <helpers/SimpleMeshTables.h>
 #include <helpers/StaticPoolPacketManager.h>
@@ -80,6 +82,27 @@
 // hashes make the anchor-hop match collision-proof, but every repeater on the route
 // has to support them. Left unset, the user's own setting is kept.
 //#define TRACKER_PATH_HASH_MODE 1
+
+// Attempts per beacon: up to TRACKER_MAX_DIRECT direct route candidates, then floods.
+#define TRACKER_MAX_DIRECT          3
+#define TRACKER_MAX_ATTEMPTS        5
+
+// Put the reverse of the chosen route into each direct beacon so the home companion
+// can ACK along it instead of its stale stored path. Needs the companion to run this
+// firmware with COMPANION_ACCEPT_RETURN_HINTS; a stock companion just ignores the field.
+#ifndef TRACKER_RETURN_HINT
+#define TRACKER_RETURN_HINT 1
+#endif
+
+// Receiving side of the hint: a companion takes a contact's return-path hint as its path
+// back to that contact. Harmless for any other contact (only its own route changes).
+#ifndef COMPANION_ACCEPT_RETURN_HINTS
+#define COMPANION_ACCEPT_RETURN_HINTS 1
+#endif
+
+// Where the home companion stands, for the geographic fallback route. Optional: its
+// own advert position or the home repeater's is used when known.
+//   -D TRACKER_HOME_LAT_E6=52463436 -D TRACKER_HOME_LON_E6=13712564
 
 // Tracker debug beacon interval in minutes; 0 disables it. Off by default -- it
 // transmits unconditionally (even with no GPS fix) and is only useful for bring-up.
@@ -222,6 +245,7 @@ protected:
   void queueMessage(const ContactInfo &from, uint8_t txt_type, mesh::Packet *pkt, uint32_t sender_timestamp,
                     const uint8_t *extra, int extra_len, const char *text);
 
+  void onDirectTextRecv(ContactInfo& contact, mesh::Packet* pkt, const char *text) override;
   void onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
                      const char *text) override;
   void onCommandDataRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
@@ -321,8 +345,11 @@ private:
   bool reverseAdvertPath(const uint8_t* key_prefix, uint8_t key_len, uint8_t* dest, uint8_t& dest_len);
   void buildAdvertCandidate();
   void dedupeAdvertCandidate();
-  uint8_t countTrackerPathCandidates() const;
+  void buildTrackerCandidates(bool far);
+  void addTrackerCandidate(const uint8_t* path, uint8_t len, uint8_t slot);
   uint8_t applyTrackerPathCandidate(ContactInfo& companion, uint8_t attempt);
+  bool trackerHomePosition(int32_t& lat_e6, int32_t& lon_e6) const;
+  void trackerRouteSummary(char* buf, size_t buf_len) const;
 
   DataStore* _store;
   NodePrefs _prefs;
@@ -356,12 +383,12 @@ private:
   struct TrackerSend {
     char event[12];
     uint32_t timestamp;
-    uint32_t expected_acks[4];
+    uint32_t expected_acks[TRACKER_MAX_ATTEMPTS];
     unsigned long send_expiry;
-    uint8_t attempt;       // next attempt to send (0..3), 0xFF = idle
+    uint8_t attempt;       // next attempt to send, 0xFF = idle
     uint8_t max_attempts;
     uint8_t num_direct;    // leading attempts that use a direct path candidate
-    uint8_t slot_of[4];    // which route each attempt used (TRACKER_SLOT_*, or flood)
+    uint8_t slot_of[TRACKER_MAX_ATTEMPTS];   // which route each attempt used (TRACKER_SLOT_*)
     bool debug_info;
     bool is_backlog;       // replaying a queued fix rather than the live position
   };
@@ -375,7 +402,7 @@ private:
   bool _companion_key_ok;
 
   // outcome of the last ACKed beacon, reported in the next one so the field data shows
-  // which route actually works: slot 0 stored, 1 advert, 2 anchor, 3 flood
+  // which route actually works (TRACKER_SLOT_*)
   uint8_t _last_slot, _last_tries;
   unsigned long _tracker_last_ack = 0;   // millis() of the last ACKed beacon, 0 = none yet
   unsigned long _last_motion_ms;
@@ -408,6 +435,20 @@ private:
   // route derived from a recently heard advert, reversed into our sending direction
   uint8_t _advert_path[MAX_PATH_SIZE];
   uint8_t _advert_path_len;
+
+  // links overheard in adverts, for routing home from wherever we are
+  TrackerRouteGraph _route_graph;
+  // direct routes to try for the beacon in flight, in order; a flood follows them
+  struct TrackerCandidate {
+    uint8_t path[MAX_PATH_SIZE];
+    uint8_t len;
+    uint8_t slot;          // TRACKER_SLOT_*
+  };
+  TrackerCandidate _cand[TRACKER_MAX_DIRECT];
+  uint8_t _num_cand;
+  // reverse of the route the current attempt uses, sent along so the companion's ACK
+  // takes it back (see helpers/TrackerPathHint.h); empty for floods
+  char _return_hint[TRACKER_HINT_MAX_TEXT + 1];
 
   TransportKey send_scope;
 

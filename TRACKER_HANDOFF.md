@@ -1,4 +1,35 @@
-# T1000-E Tracker – Übergabe (Stand 2026-10-23)
+# T1000-E Tracker – Übergabe (Stand 2026-10-27)
+
+## Neu 27.10.: Routen aus gehörten Adverts + Rückweg-Hinweis
+
+- **Verbindungsgraph** (`src/helpers/TrackerRouteGraph.{h,cpp}`): Jeder gehörte Advert liefert seinen
+  Laufweg (Absender, dann jede Weiterleitung). Jedes Paar darin ist eine Funkverbindung, die gerade
+  funktioniert hat. Der Tracker sammelt sie (48 Knoten, 96 Kanten, nur RAM) und sucht per Dijkstra
+  die kürzeste Kette von seinen aktuellen Nachbarn zum Anchor (Heim-Repeater). Nachbar zählt nur,
+  wenn < 2 h alt und < 1,5 km von der Stelle, wo er gehört wurde; Repeater-Kanten gelten 48 h.
+- **Geografie nur als Notnagel**: reicht der Graph nicht bis zum Anchor, nimmt der Tracker den
+  erreichbaren Repeater, der am nächsten an zuhause steht (und näher als er selbst), und hängt den
+  Anchor an, aber nur wenn dieser geratene letzte Link < 5 km ist.
+- **Rückweg-Hinweis** (`src/helpers/TrackerPathHint.h`): Jeder Direkt-Versuch trägt die Umkehrung
+  seines Pfades mit (`rp`). Die Base übernimmt ihn **vor** dem ACK als Pfad zurück zum Tracker
+  (`BaseChatMesh::onDirectTextRecv`, Companion `MyMesh::onDirectTextRecv`). Damit kommt das ACK
+  über denselben (frischen) Weg zurück statt über den veralteten gespeicherten Pfad.
+  **Braucht die neue Firmware auch auf der HA-Base (Heltec V4)**; eine Stock-Base ignoriert das Feld.
+- **Kandidaten-Reihenfolge** (max. 3 direkt, dann Flood, max. 5 Versuche):
+  gespeichert (0) → Graph (4) → Advert umgekehrt (1) → Geo (5) → Anchor (2) → Flood (3).
+  Über 2 km von der letzten ACK-Position fallen nur „gespeichert" und „Anchor" weg; Graph/Advert/Geo
+  bleiben, weil sie aus dem stammen, was der Tracker *hier* hört.
+- **Neue Felder**: TRK1 Feld 10 = Rückweg-Hinweis (`1:c7a3f2` = Hash-Breite 1, Hops ab Base; leer bei
+  Flood), Feld 11 = Graphgröße `Knoten/Kanten`. JSON: `"rp"`, `"g"` (nur wenn es in 160 Zeichen passt).
+- **Neue Slot-Werte** in `slot`: 4 = Graph, 5 = Geo (0–3 unverändert).
+- Nebenbei: `hasMotion()/clearMotion()` jetzt virtuell im `SensorManager` (vorher baute der Branch
+  auf GPS-Boards außer T1000e nicht, z. B. Heltec V4).
+- Tests: `pio test -e native -f test_tracker_route_graph` (13 Fälle).
+- Builds: `t1000e_companion_radio_ble` (RAM 63,2 %, Flash 46,4 %), `_usb`, `heltec_v4_companion_radio_usb`.
+
+---
+
+
 
 Für die Session mit Zugriff auf Home Assistant (HA). Firmware-Seite ist fertig und gebaut,
 **auf Funk/Hardware noch nicht getestet** und **noch nicht auf den Tracker geflasht**.

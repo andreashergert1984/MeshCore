@@ -43,8 +43,8 @@ public:
   const char* getSettingValue(int i) const override;
   bool setSettingValue(const char* name, const char* value) override;
   LocationProvider* getLocationProvider() { return _nmea; }
-  bool hasMotion() const { return motion_detected; }
-  void clearMotion() { motion_detected = false; }
+  bool hasMotion() const override { return motion_detected; }
+  void clearMotion() override { motion_detected = false; }
 };
 
 #ifdef DISPLAY_CLASS

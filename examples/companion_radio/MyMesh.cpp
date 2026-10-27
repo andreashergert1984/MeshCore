@@ -385,6 +385,14 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
     strcpy(p->name, contact.name);
     p->recv_timestamp = getRTCClock()->getCurrentTime();
     p->path_len = mesh::Packet::copyPath(p->path, path, path_len);
+
+#if ENV_INCLUDE_GPS == 1
+    // every advert also describes the links it travelled over; the tracker routes home on them
+    _route_graph.addAdvert(contact.id.pub_key, contact.type == ADV_TYPE_REPEATER,
+                           contact.gps_lat, contact.gps_lon, path_len, path,
+                           getRTCClock()->getCurrentTime(),
+                           (int32_t)(sensors.node_lat * 1e6), (int32_t)(sensors.node_lon * 1e6));
+#endif
   }
 
   if (_listener) _listener->onDiscoveredContact(contact, is_new, path_len, path);
@@ -512,7 +520,6 @@ ContactInfo* MyMesh::findHomeCompanion() {
 #if ENV_INCLUDE_GPS == 1
 
 #define TRACKER_SEND_IDLE           0xFF
-#define TRACKER_MAX_ATTEMPTS        4
 #define TRACKER_ACK_MARGIN_MILLIS   3000
 #define TRACKER_DIST_THRESHOLD_M    300.0
 #define TRACKER_DIST_SPACING_MILLIS (2UL * 60UL * 1000UL)
@@ -676,57 +683,99 @@ void MyMesh::dedupeAdvertCandidate() {
   }
 }
 
-// Ordered route candidates tried before falling back to a flood:
-//   0  the stored out_path             -- usually right, free when it is
-//   1  reversed advert path            -- fresh, and derived from where we are now
+// Route candidates, tried in this order before falling back to a flood. The numbers
+// are reported to Home Assistant (slot field), so they never change meaning:
+//   0  the stored out_path             -- usually right near the last ACK, free when it is
+//   4  shortest route over overheard links (TrackerRouteGraph) -- fresh, from where we are
+//   1  reversed advert path            -- the companion's or home repeater's own advert
+//   5  geographic guess                -- reachable repeater nearest home, then the anchor
 //   2  single hop to the anchor        -- the tail that never changes
-// A flood follows, which is what actually repairs out_path for next time.
+//   3  flood                           -- what actually repairs out_path for next time
 #define TRACKER_SLOT_STORED   0
 #define TRACKER_SLOT_ADVERT   1
 #define TRACKER_SLOT_ANCHOR   2
+#define TRACKER_SLOT_FLOOD    3
+#define TRACKER_SLOT_GRAPH    4
+#define TRACKER_SLOT_GEO      5
 
-uint8_t MyMesh::countTrackerPathCandidates() const {
-  uint8_t n = 0;
-  if (_base_path_len != OUT_PATH_UNKNOWN && PATH_HOP_COUNT(_base_path_len) > 0) n++;
-  if (_advert_path_len != OUT_PATH_UNKNOWN && PATH_HOP_COUNT(_advert_path_len) > 0) n++;
-  if (_anchor_hop_size > 0) n++;
-  return n;
+void MyMesh::addTrackerCandidate(const uint8_t* path, uint8_t len, uint8_t slot) {
+  if (_num_cand >= TRACKER_MAX_DIRECT) return;
+  if (len == OUT_PATH_UNKNOWN || PATH_HOP_COUNT(len) == 0) return;
+  uint8_t bytes = PATH_HOP_COUNT(len) * PATH_HASH_SIZE(len);
+  if (PATH_HASH_SIZE(len) > MAX_PATH_HASH_SIZE || bytes > MAX_PATH_SIZE) return;
+  // an identical route would only re-send the same packet down the same hops
+  for (uint8_t i = 0; i < _num_cand; i++) {
+    if (_cand[i].len == len && memcmp(_cand[i].path, path, bytes) == 0) return;
+  }
+  memcpy(_cand[_num_cand].path, path, bytes);
+  _cand[_num_cand].len = len;
+  _cand[_num_cand].slot = slot;
+  _num_cand++;
 }
 
-// Point companion.out_path at the n'th available candidate, or reset it to flood.
-#define TRACKER_SLOT_FLOOD    3
+// Where the companion stands: build flag, else its own advert, else the home repeater's.
+bool MyMesh::trackerHomePosition(int32_t& lat_e6, int32_t& lon_e6) const {
+#if defined(TRACKER_HOME_LAT_E6) && defined(TRACKER_HOME_LON_E6)
+  lat_e6 = TRACKER_HOME_LAT_E6;
+  lon_e6 = TRACKER_HOME_LON_E6;
+  return true;
+#else
+  ContactInfo* companion = const_cast<MyMesh*>(this)->findHomeCompanion();
+  if (companion && (companion->gps_lat != 0 || companion->gps_lon != 0)) {
+    lat_e6 = companion->gps_lat;
+    lon_e6 = companion->gps_lon;
+    return true;
+  }
+  return _anchor_hop_size > 0 && _route_graph.nodePosition(_anchor_hop, _anchor_hop_size, lat_e6, lon_e6);
+#endif
+}
 
+// far: we are well away from the last ACKed position, so the stored path and the bare
+// anchor hop describe somewhere else; only routes derived from what we hear here count.
+void MyMesh::buildTrackerCandidates(bool far) {
+  _num_cand = 0;
+  uint32_t now = getRTCClock()->getCurrentTime();
+  int32_t my_lat = (int32_t)(sensors.node_lat * 1e6), my_lon = (int32_t)(sensors.node_lon * 1e6);
+  uint8_t path[MAX_PATH_SIZE];
+
+  if (!far) addTrackerCandidate(_base_path, _base_path_len, TRACKER_SLOT_STORED);
+  if (_anchor_hop_size > 0) {
+    addTrackerCandidate(path, _route_graph.findRoute(_anchor_hop, _anchor_hop_size, now, my_lat, my_lon, path),
+                        TRACKER_SLOT_GRAPH);
+  }
+  addTrackerCandidate(_advert_path, _advert_path_len, TRACKER_SLOT_ADVERT);
+  int32_t home_lat, home_lon;
+  if (_anchor_hop_size > 0 && trackerHomePosition(home_lat, home_lon)) {
+    addTrackerCandidate(path, _route_graph.findGeoRoute(_anchor_hop, _anchor_hop_size, home_lat, home_lon,
+                                                        now, my_lat, my_lon, path),
+                        TRACKER_SLOT_GEO);
+  }
+  if (!far && _anchor_hop_size > 0) addTrackerCandidate(_anchor_hop, PATH_LEN(1, _anchor_hop_size), TRACKER_SLOT_ANCHOR);
+}
+
+// Point companion.out_path at the candidate for this attempt, or reset it to flood.
 uint8_t MyMesh::applyTrackerPathCandidate(ContactInfo& companion, uint8_t attempt) {
-  uint8_t slot = 0;
-  for (uint8_t which = 0; which <= TRACKER_SLOT_ANCHOR; which++) {
-    const uint8_t* src = NULL;
-    uint8_t len = 0;
-    const char* label = "";
-
-    if (which == TRACKER_SLOT_STORED
-        && _base_path_len != OUT_PATH_UNKNOWN && PATH_HOP_COUNT(_base_path_len) > 0) {
-      src = _base_path; len = _base_path_len; label = "stored path";
-    } else if (which == TRACKER_SLOT_ADVERT
-        && _advert_path_len != OUT_PATH_UNKNOWN && PATH_HOP_COUNT(_advert_path_len) > 0) {
-      src = _advert_path; len = _advert_path_len; label = "advert-derived path";
-    } else if (which == TRACKER_SLOT_ANCHOR && _anchor_hop_size > 0) {
-      src = _anchor_hop; len = PATH_LEN(1, _anchor_hop_size); label = "anchor hop";
-    }
-    if (src == NULL) continue;
-
-    if (slot == attempt) {
-      companion.out_path_len = len;
-      memcpy(companion.out_path, src, PATH_HOP_COUNT(len) * PATH_HASH_SIZE(len));
-      MESH_DEBUG_PRINTLN("Tracker: attempt %d -> %s (%d hops)", (uint32_t)attempt, label,
-                         (uint32_t)PATH_HOP_COUNT(len));
-      return which;
-    }
-    slot++;
+  _return_hint[0] = 0;
+  if (attempt < _tracker_send.num_direct && attempt < _num_cand) {
+    const TrackerCandidate& c = _cand[attempt];
+    companion.out_path_len = c.len;
+    memcpy(companion.out_path, c.path, PATH_HOP_COUNT(c.len) * PATH_HASH_SIZE(c.len));
+#if TRACKER_RETURN_HINT
+    trackerHintEncode(c.path, c.len, _return_hint, sizeof(_return_hint));
+#endif
+    MESH_DEBUG_PRINTLN("Tracker: attempt %d -> slot %d (%d hops)", (uint32_t)attempt, (uint32_t)c.slot,
+                       (uint32_t)PATH_HOP_COUNT(c.len));
+    return c.slot;
   }
 
   MESH_DEBUG_PRINTLN("Tracker: attempt %d -> flood", (uint32_t)attempt);
   companion.out_path_len = OUT_PATH_UNKNOWN;
   return TRACKER_SLOT_FLOOD;
+}
+
+// "<nodes>/<edges>" of the link graph, reported so field data shows how much it knew
+void MyMesh::trackerRouteSummary(char* buf, size_t buf_len) const {
+  snprintf(buf, buf_len, "%d/%d", _route_graph.numNodes(), _route_graph.numEdges());
 }
 
 // Put the contact's route back to what it was before candidates were substituted into it.
@@ -778,6 +827,21 @@ void MyMesh::queueBacklog(double lat, double lon, float alt, uint16_t batt, uint
 #endif
 }
 
+// add "rp" (return-path hint, direct attempts only) and "g" (graph size) before the closing
+// brace -- each only if it still fits, a truncated JSON would not parse at all
+static void appendTrackerJsonExtras(char* buf, size_t buf_len, const char* hint, const char* graph) {
+  size_t n = strlen(buf);
+  if (n == 0 || buf[n - 1] != '}') return;
+  char extra[TRACKER_HINT_MAX_TEXT + 32];
+  size_t room = buf_len - n;   // incl. the brace we replace, minus the terminator
+  if (hint[0]) {
+    snprintf(extra, sizeof(extra), ",\"rp\":\"%s\"", hint);
+    if (strlen(extra) < room) { strcpy(&buf[n - 1], extra); n += strlen(extra); strcpy(&buf[n - 1], "}"); room = buf_len - n; }
+  }
+  snprintf(extra, sizeof(extra), ",\"g\":\"%s\"", graph);
+  if (strlen(extra) < room) { strcpy(&buf[n - 1], extra); n += strlen(extra); strcpy(&buf[n - 1], "}"); }
+}
+
 void MyMesh::buildTrackerJson(char* buf, size_t buf_len, const char* event, bool debug_info) {
   uint32_t now = getRTCClock()->getCurrentTime();
   double lat = sensors.node_lat, lon = sensors.node_lon, alt = sensors.node_altitude;
@@ -792,20 +856,26 @@ void MyMesh::buildTrackerJson(char* buf, size_t buf_len, const char* event, bool
   // route of the previous ACKed beacon (-1 until there is one), so the field data shows
   // which candidate actually works: 0 stored, 1 advert, 2 anchor, 3 flood
   int slot = _last_tries ? (int)_last_slot : -1;
+  char graph[12];
+  trackerRouteSummary(graph, sizeof(graph));
 #ifdef TRACKER_COMPACT_PAYLOAD
-  snprintf(buf, buf_len, "TRK1,%s,%.6f,%.6f,%.0f,%u,%u,%d,%u,%u",
-           event, lat, lon, alt, batt, now, slot, (unsigned)_last_tries, (unsigned)_backlog_count);
+  // field 10 is the return-path hint (empty on floods), field 11 the graph size
+  snprintf(buf, buf_len, "TRK1,%s,%.6f,%.6f,%.0f,%u,%u,%d,%u,%u,%s,%s",
+           event, lat, lon, alt, batt, now, slot, (unsigned)_last_tries, (unsigned)_backlog_count,
+           _return_hint, graph);
 #else
   if (debug_info) {
     snprintf(buf, buf_len,
              "{\"type\":\"tracker\",\"event\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u,\"gps\":%d,\"int\":%u,\"time\":%u,\"slot\":%d,\"tries\":%u,\"q\":%u}",
              event, lat, lon, alt, batt, (int)_prefs.gps_enabled, _prefs.gps_interval, now,
              slot, (unsigned)_last_tries, (unsigned)_backlog_count);
+    appendTrackerJsonExtras(buf, buf_len, _return_hint, graph);
   } else {
     snprintf(buf, buf_len,
              "{\"type\":\"tracker\",\"event\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.0f,\"batt_mv\":%u,\"time\":%u,\"slot\":%d,\"tries\":%u,\"q\":%u}",
              event, lat, lon, alt, batt, now,
              slot, (unsigned)_last_tries, (unsigned)_backlog_count);
+    appendTrackerJsonExtras(buf, buf_len, _return_hint, graph);
   }
 #endif
 }
@@ -814,6 +884,7 @@ void MyMesh::sendTrackerBeacon(const char* event, bool debug_info, bool backlog)
   ContactInfo* companion = findHomeCompanion();
   if (companion == NULL) {
     // no companion contact known -- best effort on public channel 0
+    _return_hint[0] = 0;
     char json[MAX_TEXT_LEN + 1];
     buildTrackerJson(json, sizeof(json), event, debug_info);
     ChannelDetails ch;
@@ -858,19 +929,22 @@ void MyMesh::sendTrackerBeacon(const char* event, bool debug_info, bool backlog)
   _tracker_send.timestamp = getRTCClock()->getCurrentTimeUnique();
   memset(_tracker_send.expected_acks, 0, sizeof(_tracker_send.expected_acks));
   _tracker_send.attempt = 0;
-  _tracker_send.num_direct = countTrackerPathCandidates();
 
-  // Well away from where we were last confirmed, the companion's path back to *us*
-  // is stale for the same reason ours is stale: we moved and it has not noticed. Its
-  // ACK goes out via sendAckTo(), which uses that stored out_path, so a direct send
-  // that genuinely arrives still produces no ACK we can hear. Only a flood fixes both
-  // directions -- the reply comes back as a path-return carrying the ACK. So past this
-  // distance the direct candidates are not worth their airtime; go straight to flood.
+  // Well away from where we were last confirmed, both stored routes are stale: ours to
+  // the companion, and the companion's back to us, which its ACK takes (sendAckTo()).
+  // Routes derived from what we hear here still deserve a try -- with the return hint
+  // the companion ACKs along their reverse. Without the hint, a direct send that arrives
+  // still produces no ACK we can hear, so only a flood (answered by a path-return) helps.
   double moved = metresFromLastAck();
-  if (!backlog && moved >= TRACKER_FAR_THRESHOLD_M && _tracker_send.num_direct > 0) {
-    MESH_DEBUG_PRINTLN("Tracker: %d m from last ACK, skipping direct candidates",
-                       (uint32_t)moved);
-    _tracker_send.num_direct = 0;
+  bool far = !backlog && moved >= TRACKER_FAR_THRESHOLD_M;
+  buildTrackerCandidates(far);
+  _tracker_send.num_direct = _num_cand;
+#if !TRACKER_RETURN_HINT
+  if (far) _tracker_send.num_direct = 0;
+#endif
+  if (far) {
+    MESH_DEBUG_PRINTLN("Tracker: %d m from last ACK, %d fresh direct candidates",
+                       (uint32_t)moved, (uint32_t)_tracker_send.num_direct);
   }
 
   // one attempt per direct candidate, plus a couple of floods to recover the path
@@ -1031,6 +1105,24 @@ void MyMesh::sendFloodScoped(const mesh::GroupChannel& channel, mesh::Packet* pk
     auto scope = send_scope.isNull() ? &default_scope : &send_scope;
     sendFloodScoped(*scope, pkt, delay_millis);
   }
+}
+
+// A roaming tracker writes the reverse of the route it used into its beacon (see
+// helpers/TrackerPathHint.h). Our stored path to it is from wherever it last was, so the
+// ACK would get lost on it; take the tracker's route instead. Only a contact's own message
+// can change our path to that contact, so this cannot misroute anything else.
+void MyMesh::onDirectTextRecv(ContactInfo& contact, mesh::Packet* pkt, const char *text) {
+#if COMPANION_ACCEPT_RETURN_HINTS
+  uint8_t path[MAX_PATH_SIZE];
+  uint8_t len = trackerHintFind(text, path, sizeof(path));
+  if (len == OUT_PATH_UNKNOWN || !mesh::Packet::isValidPathLen(len)) return;
+  uint8_t bytes = (len & 63) * ((len >> 6) + 1);
+  if (contact.out_path_len == len && memcmp(contact.out_path, path, bytes) == 0) return;   // already in use
+  contact.out_path_len = mesh::Packet::copyPath(contact.out_path, path, len);
+  contact.lastmod = getRTCClock()->getCurrentTime();
+  MESH_DEBUG_PRINTLN("return hint from %s: %d hops", contact.name, (uint32_t)(len & 63));
+  onContactPathUpdated(contact);   // the app / Home Assistant sees the new route too
+#endif
 }
 
 void MyMesh::onMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uint32_t sender_timestamp,
@@ -1438,6 +1530,8 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   memset(_anchor_hop, 0, sizeof(_anchor_hop));
   _base_path_len = 0xFF;     // OUT_PATH_UNKNOWN
   _advert_path_len = 0xFF;   // OUT_PATH_UNKNOWN
+  _num_cand = 0;
+  _return_hint[0] = 0;
   memset(advert_paths, 0, sizeof(advert_paths));
   memset(send_scope.key, 0, sizeof(send_scope.key));
   send_unscoped = false;

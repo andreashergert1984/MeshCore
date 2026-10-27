@@ -24,6 +24,9 @@ public:
   virtual bool setSettingValue(const char* name, const char* value) { return false; }
   virtual LocationProvider* getLocationProvider() { return NULL; }
   virtual bool isGPSDetected() const { return false; }
+  // boards with an accelerometer report movement here (used by the GPS tracker)
+  virtual bool hasMotion() const { return false; }
+  virtual void clearMotion() { }
 
   // Helper functions to manage setting by keys (useful in many places ...)
   const char* getSettingByKey(const char* key) {
