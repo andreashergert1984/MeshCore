@@ -95,6 +95,9 @@ class HomeScreen : public UIScreen {
     ADVERT,
 #if ENV_INCLUDE_GPS == 1
     GPS,
+#if UI_TRACKER_PAGE == 1
+    TRACKER,
+#endif
 #endif
 #if UI_SENSORS_PAGE == 1
     SENSORS,
@@ -432,6 +435,50 @@ public:
         display.drawTextRightAlign(display.width()-1, y, buf);
         y = y + 12;
       }
+#if UI_TRACKER_PAGE == 1
+    } else if (_page == HomePage::TRACKER) {
+      static const char* const slot_names[] = { "stored", "advert", "anchor", "flood", "graph", "geo" };
+      MyMesh::TrackerStatus st;
+      the_mesh.getTrackerStatus(st);
+      char buf[32];
+      int y = 18;
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextLeftAlign(0, y, "tracker");
+      display.setColor(UIColor::primary_txt);
+      if (!_task->getGPSState()) strcpy(buf, "gps off");
+      else if (!st.companion_known) strcpy(buf, "no base yet");
+      else if (!the_mesh.trackerActive()) strcpy(buf, "no fix");
+      else if (st.sending) sprintf(buf, "send %d/%d", st.attempt, st.max_attempts);
+      else strcpy(buf, "ready");
+      display.drawTextRightAlign(display.width()-1, y, buf);
+      y += 12;
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextLeftAlign(0, y, "ack");
+      display.setColor(UIColor::primary_txt);
+      unsigned long ack = the_mesh.trackerLastAckMillis();
+      if (ack == 0) {
+        strcpy(buf, "none");
+      } else {
+        unsigned long age = (millis() - ack) / 1000;
+        const char* via = st.last_slot < 6 ? slot_names[st.last_slot] : "?";
+        if (age < 3600) sprintf(buf, "%lum %s/%u", age / 60, via, (unsigned)st.last_tries);
+        else sprintf(buf, "%luh %s/%u", age / 3600, via, (unsigned)st.last_tries);
+      }
+      display.drawTextRightAlign(display.width()-1, y, buf);
+      y += 12;
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextLeftAlign(0, y, "next");
+      display.setColor(UIColor::primary_txt);
+      if (st.next_secs == 0) strcpy(buf, "-");
+      else sprintf(buf, "%lu:%02lu", (unsigned long)(st.next_secs / 60), (unsigned long)(st.next_secs % 60));
+      display.drawTextRightAlign(display.width()-1, y, buf);
+      y += 12;
+      display.setColor(UIColor::secondary_txt);
+      display.drawTextLeftAlign(0, y, "queue/map");
+      display.setColor(UIColor::primary_txt);
+      sprintf(buf, "%u  %u/%u", (unsigned)st.queued, (unsigned)st.graph_nodes, (unsigned)st.graph_edges);
+      display.drawTextRightAlign(display.width()-1, y, buf);
+#endif
 #endif
 #if UI_SENSORS_PAGE == 1
     } else if (_page == HomePage::SENSORS) {

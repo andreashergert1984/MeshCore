@@ -788,6 +788,23 @@ void MyMesh::restoreBasePath(ContactInfo& companion) {
   }
 }
 
+void MyMesh::getTrackerStatus(TrackerStatus& st) {
+  st.companion_known = findHomeCompanion() != NULL;
+  st.sending = _tracker_send.attempt != TRACKER_SEND_IDLE;
+  st.attempt = st.sending ? _tracker_send.attempt : 0;
+  st.max_attempts = st.sending ? _tracker_send.max_attempts : 0;
+  st.last_slot = _last_slot;
+  st.last_tries = _last_tries;
+  st.queued = _backlog_count;
+  st.graph_nodes = _route_graph.numNodes();
+  st.graph_edges = _route_graph.numEdges();
+  st.next_secs = 0;
+  if (_prefs.gps_enabled && _prefs.gps_interval > 0 && _next_tracker_beacon > 0) {
+    long left = (long)(_next_tracker_beacon - millis());
+    st.next_secs = left > 0 ? (uint32_t)(left / 1000) + 1 : 1;
+  }
+}
+
 bool MyMesh::trackerStationary() const {
   if ((millis() - _last_motion_ms) < TRACKER_IDLE_AFTER_SECS * 1000UL) return false;
   double d = metresFromLastAck();
@@ -887,6 +904,10 @@ void MyMesh::buildTrackerJson(char* buf, size_t buf_len, const char* event, bool
 void MyMesh::sendTrackerBeacon(const char* event, bool debug_info, bool backlog) {
   ContactInfo* companion = findHomeCompanion();
   if (companion == NULL) {
+#if !TRACKER_PUBLIC_FALLBACK
+    // companion not heard yet: keep the position off the public channel and wait
+    return;
+#endif
     // no companion contact known -- best effort on public channel 0
     _return_hint[0] = 0;
     char json[MAX_TEXT_LEN + 1];
@@ -1564,8 +1585,13 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _prefs.bw = LORA_BW;
   _prefs.cr = LORA_CR;
   _prefs.tx_power_dbm = LORA_TX_POWER;
+#ifdef TRACKER_DEFAULT_INTERVAL_SECS
+  _prefs.gps_enabled = 1;       // tracker build: GPS and beacons on out of the box
+  _prefs.gps_interval = TRACKER_DEFAULT_INTERVAL_SECS;
+#else
   _prefs.gps_enabled = 0;       // GPS disabled by default
   _prefs.gps_interval = 0;      // No automatic GPS updates by default
+#endif
   _prefs.radio_fem_rxgain = 1;
 #ifdef RADIO_FEM_TXGAIN
   _prefs.radio_fem_txgain = RADIO_FEM_TXGAIN;   // board-specific default for PA

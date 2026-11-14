@@ -104,6 +104,13 @@
 // own advert position or the home repeater's is used when known.
 //   -D TRACKER_HOME_LAT_E6=52463436 -D TRACKER_HOME_LON_E6=13712564
 
+// With no companion contact known yet (its advert was never heard), beacons fall back to
+// a group message on channel 0. That is the public channel on a stock setup; set to 0 to
+// hold beacons back until the companion is known.
+#ifndef TRACKER_PUBLIC_FALLBACK
+#define TRACKER_PUBLIC_FALLBACK 1
+#endif
+
 // Tracker debug beacon interval in minutes; 0 disables it. Off by default -- it
 // transmits unconditionally (even with no GPS fix) and is only useful for bring-up.
 #ifndef TRACKER_DEBUG_BEACON_MINS
@@ -209,6 +216,18 @@ public:
   // LED feedback for the tracker build: GPS on with a position, and time of last ACKed beacon
   bool trackerActive() const { return _prefs.gps_enabled && (sensors.node_lat != 0.0 || sensors.node_lon != 0.0); }
   unsigned long trackerLastAckMillis() const { return _tracker_last_ack; }
+  // state for a tracker page on boards with a display
+  struct TrackerStatus {
+    bool companion_known;    // the companion is in the contact list, beacons can be sent
+    bool sending;            // a beacon is in flight
+    uint8_t attempt, max_attempts;
+    uint8_t last_slot;       // route of the last ACKed beacon (TRACKER_SLOT_*), valid if last_tries > 0
+    uint8_t last_tries;
+    uint8_t queued;          // fixes waiting for coverage
+    uint8_t graph_nodes, graph_edges;
+    uint32_t next_secs;      // seconds until the next interval beacon, 0 = not armed
+  };
+  void getTrackerStatus(TrackerStatus& st);
   void enterCLIRescue();
 
   int  getRecentlyHeard(AdvertPath dest[], int max_num);
