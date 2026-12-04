@@ -185,5 +185,23 @@ public:
   bool setChannel(int idx, const ChannelDetails& src);
   int findChannelIdx(const mesh::GroupChannel& ch);
 
+  virtual void savePrefs() { }
+  virtual void enterCLIRescue() { }
+
+  // GPS tracker state for the UI (LED heartbeat, tracker page); the defaults mean "no tracker"
+  struct TrackerStatus {
+    bool companion_known;    // the companion is in the contact list, beacons can be sent
+    bool sending;            // a beacon is in flight
+    uint8_t attempt, max_attempts;
+    uint8_t last_slot;       // route of the last ACKed beacon (TRACKER_SLOT_*), valid if last_tries > 0
+    uint8_t last_tries;
+    uint8_t queued;          // fixes waiting for coverage
+    uint8_t graph_nodes, graph_edges;
+    uint32_t next_secs;      // seconds until the next interval beacon, 0 = not armed
+  };
+  virtual bool trackerActive() const { return false; }               // GPS on with a position
+  virtual unsigned long trackerLastAckMillis() const { return 0; }   // millis() of the last ACKed beacon
+  virtual void getTrackerStatus(TrackerStatus& st) { memset(&st, 0, sizeof(st)); }
+
   void loop();
 };

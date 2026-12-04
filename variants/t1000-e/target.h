@@ -10,6 +10,7 @@
 #include <helpers/sensors/LocationProvider.h>
 #ifdef DISPLAY_CLASS
   #include "NullDisplayDriver.h"
+  #include <UITask.h>
 #endif
 
 // bounds for the "gps_interval" setting; shared with MyMesh so the value stored in
@@ -17,12 +18,14 @@
 #define GPS_INTERVAL_MIN_SECS   60
 #define GPS_INTERVAL_MAX_SECS   3600
 
+class AirohaGpsDriver;
+
 class T1000SensorManager: public SensorManager {
-  bool gps_active = false;
   uint32_t gps_interval_secs = 0;
   bool accel_ok = false;
   bool motion_detected = false;
   LocationProvider * _nmea;
+  AirohaGpsDriver* _gps_driver;
 
   // accelerometer motion detector state
   unsigned long _next_accel_poll = 0;
@@ -34,7 +37,8 @@ class T1000SensorManager: public SensorManager {
   void stop_gps();
   void poll_accel();
 public:
-  T1000SensorManager(LocationProvider &nmea): _nmea(&nmea) { }
+  T1000SensorManager(LocationProvider &nmea, AirohaGpsDriver& gps_driver)
+    : _nmea(&nmea), _gps_driver(&gps_driver) { }
   bool begin() override;
   bool querySensors(uint8_t requester_permissions, CayenneLPP& telemetry) override;
   void loop() override;
@@ -49,6 +53,7 @@ public:
 
 #ifdef DISPLAY_CLASS
   extern NullDisplayDriver display;
+  extern UITask ui_task;
 #endif
 
 extern T1000eBoard board;
