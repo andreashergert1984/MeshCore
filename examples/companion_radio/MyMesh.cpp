@@ -509,6 +509,9 @@ ContactInfo* MyMesh::findHomeCompanion() {
 #define TRACKER_SEND_IDLE           0xFF
 #define TRACKER_ACK_MARGIN_MILLIS   3000
 #define TRACKER_DIST_THRESHOLD_M    300.0
+#ifndef TRACKER_FLOOD_ADVERT_MIN_SECS
+#define TRACKER_FLOOD_ADVERT_MIN_SECS (12UL * 60UL * 60UL)   // at most one flood advert per 12 h
+#endif
 #define TRACKER_DIST_SPACING_MILLIS (2UL * 60UL * 1000UL)
 // after a beacon exhausts all attempts we are probably out of coverage: back off
 // the distance trigger so we don't burn battery re-flooding every 2 minutes
@@ -3305,6 +3308,18 @@ void MyMesh::checkSerialInterface() {
   }
 }
 
+#if ENV_INCLUDE_GPS == 1
+// The beacon message itself carries the position, so the flood advert that used to go
+// out with every beacon only loaded the mesh (the T1000e topped the flood-advert
+// leaderboard). Keep one now and then so the node stays visible on maps and contact lists.
+void MyMesh::maybeTrackerFloodAdvert() {
+  if (_next_tracker_advert != 0 && !millisHasNowPassed(_next_tracker_advert)) return;
+  _next_tracker_advert = millis() + TRACKER_FLOOD_ADVERT_MIN_SECS * 1000UL;
+  auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+  if (pkt) sendFlood(pkt);
+}
+#endif
+
 void MyMesh::loop() {
   BaseChatMesh::loop();
 
@@ -3325,8 +3340,7 @@ void MyMesh::loop() {
       (sensors.node_lat != 0.0 || sensors.node_lon != 0.0) &&
       millisHasNowPassed(_next_tracker_beacon)) {
     _next_tracker_beacon = millis() + (unsigned long)trackerIntervalSecs() * 1000UL;
-    auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
-    if (pkt) sendFlood(pkt);
+    maybeTrackerFloodAdvert();
     sendTrackerBeacon("interval", false);
   }
 
@@ -3340,8 +3354,7 @@ void MyMesh::loop() {
     if (millisHasNowPassed(_last_motion_beacon) &&
         (sensors.node_lat != 0.0 || sensors.node_lon != 0.0)) {
       _last_motion_beacon = millis() + 5UL * 60UL * 1000UL;
-      auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
-      if (pkt) sendFlood(pkt);
+      maybeTrackerFloodAdvert();
       sendTrackerBeacon("motion", false);
     }
   }

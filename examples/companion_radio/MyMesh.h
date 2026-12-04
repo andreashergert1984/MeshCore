@@ -313,6 +313,7 @@ private:
   ContactInfo* findHomeCompanion();  // Find home assistant companion for tracker
   void buildTrackerJson(char* buf, size_t buf_len, const char* event, bool debug_info);
   void sendTrackerBeacon(const char* event, bool debug_info, bool backlog = false);
+  void maybeTrackerFloodAdvert();
   bool trackerStationary() const;
   uint32_t trackerIntervalSecs() const;
   void serviceTrackerSend();
@@ -359,6 +360,7 @@ private:
   unsigned long dirty_contacts_expiry;
   unsigned long _next_tracker_beacon;
   unsigned long _last_motion_beacon;
+  unsigned long _next_tracker_advert = 0;
   unsigned long _debug_beacon_timer;
 
   // autonomous tracker beacon send: ACK-tracked retries with path repair,
