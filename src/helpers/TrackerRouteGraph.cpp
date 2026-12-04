@@ -104,7 +104,7 @@ bool TrackerRouteGraph::isNeighbour(const Node& n, uint32_t now, int32_t my_lat_
 }
 
 void TrackerRouteGraph::shortestPaths(uint8_t hash_size, uint32_t now, int32_t my_lat_e6, int32_t my_lon_e6,
-                                      uint16_t* dist, int8_t* prev) const {
+                                      uint16_t* dist, int16_t* prev) const {
   bool done[TRG_MAX_NODES];
   for (int i = 0; i < TRG_MAX_NODES; i++) {
     dist[i] = TRG_INF;
@@ -132,12 +132,12 @@ void TrackerRouteGraph::shortestPaths(uint8_t hash_size, uint32_t now, int32_t m
       if (_nodes[v].hash_size != hash_size || done[v]) continue;
       uint32_t age_h = (now - ed.last_seen) / 3600;
       uint32_t d = dist[u] + TRG_HOP_COST + (age_h > 48 ? 48 : age_h);
-      if (d < dist[v]) { dist[v] = (uint16_t) d; prev[v] = (int8_t) u; }
+      if (d < dist[v]) { dist[v] = (uint16_t) d; prev[v] = (int16_t) u; }
     }
   }
 }
 
-uint8_t TrackerRouteGraph::writeRoute(int last, const int8_t* prev, uint8_t hash_size, const uint8_t* extra,
+uint8_t TrackerRouteGraph::writeRoute(int last, const int16_t* prev, uint8_t hash_size, const uint8_t* extra,
                                       uint8_t* out_path) const {
   int chain[TRG_MAX_HOPS];
   int n = 0;
@@ -159,7 +159,7 @@ uint8_t TrackerRouteGraph::findRoute(const uint8_t* target, uint8_t target_size,
   int t = findNode(target, target_size);
   if (t < 0) return TRG_NO_ROUTE;
   uint16_t dist[TRG_MAX_NODES];
-  int8_t prev[TRG_MAX_NODES];
+  int16_t prev[TRG_MAX_NODES];
   shortestPaths(target_size, now, my_lat_e6, my_lon_e6, dist, prev);
   if (dist[t] == TRG_INF) return TRG_NO_ROUTE;
   return writeRoute(t, prev, target_size, NULL, out_path);
@@ -170,7 +170,7 @@ uint8_t TrackerRouteGraph::findGeoRoute(const uint8_t* target, uint8_t target_si
   if (target_size == 0 || target_size > TRG_MAX_HASH) return TRG_NO_ROUTE;
   if (!hasPos(home_lat_e6, home_lon_e6) || !hasPos(my_lat_e6, my_lon_e6)) return TRG_NO_ROUTE;
   uint16_t dist[TRG_MAX_NODES];
-  int8_t prev[TRG_MAX_NODES];
+  int16_t prev[TRG_MAX_NODES];
   shortestPaths(target_size, now, my_lat_e6, my_lon_e6, dist, prev);
 
   double mine = metres(my_lat_e6, my_lon_e6, home_lat_e6, home_lon_e6);

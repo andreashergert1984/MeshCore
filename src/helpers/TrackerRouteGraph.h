@@ -25,11 +25,12 @@
 // Pure logic, no radio or clock access: the caller passes times and positions in.
 
 #ifndef TRG_MAX_NODES
-  #define TRG_MAX_NODES   48
+  #define TRG_MAX_NODES   128   // 48 was always full in Berlin (Nov 2026 field data)
 #endif
 #ifndef TRG_MAX_EDGES
-  #define TRG_MAX_EDGES   96
+  #define TRG_MAX_EDGES   256
 #endif
+static_assert(TRG_MAX_NODES <= 255, "edge node indexes are uint8_t");
 #define TRG_MAX_HASH      3
 #define TRG_MAX_HOPS      8
 #define TRG_NO_ROUTE      0xFF
@@ -114,7 +115,7 @@ private:
 
   // Dijkstra from us over nodes of one hash size; dist/prev sized TRG_MAX_NODES
   void shortestPaths(uint8_t hash_size, uint32_t now, int32_t my_lat_e6, int32_t my_lon_e6,
-                     uint16_t* dist, int8_t* prev) const;
-  uint8_t writeRoute(int last, const int8_t* prev, uint8_t hash_size, const uint8_t* extra,
+                     uint16_t* dist, int16_t* prev) const;
+  uint8_t writeRoute(int last, const int16_t* prev, uint8_t hash_size, const uint8_t* extra,
                      uint8_t* out_path) const;
 };
