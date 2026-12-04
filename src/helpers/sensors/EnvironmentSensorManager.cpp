@@ -735,7 +735,8 @@ void EnvironmentSensorManager::loop() {
   _location->loop();
   if ((long)(millis() - next_gps_update) > 0) {
 
-    if (_location->isGpsOn() && _location->hasValidFix()) {
+    if (_location->isGpsOn() && _location->hasValidFix()
+        && labs(_location->getLatitude()) <= 90000000L && labs(_location->getLongitude()) <= 180000000L) {  // drop corrupt fixes
       node_lat = ((double)_location->getLatitude())/1000000.;
       node_lon = ((double)_location->getLongitude())/1000000.;
       MESH_DEBUG_PRINTLN("lat %f lon %f", node_lat, node_lon);

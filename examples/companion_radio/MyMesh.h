@@ -314,6 +314,7 @@ private:
   void buildTrackerJson(char* buf, size_t buf_len, const char* event, bool debug_info);
   void sendTrackerBeacon(const char* event, bool debug_info, bool backlog = false);
   void maybeTrackerFloodAdvert();
+  bool trackerHasPosition() const;
   bool trackerStationary() const;
   uint32_t trackerIntervalSecs() const;
   void serviceTrackerSend();
@@ -361,6 +362,7 @@ private:
   unsigned long _next_tracker_beacon;
   unsigned long _last_motion_beacon;
   unsigned long _next_tracker_advert = 0;
+  double _boot_lat = 0.0, _boot_lon = 0.0;
   unsigned long _debug_beacon_timer;
 
   // autonomous tracker beacon send: ACK-tracked retries with path repair,

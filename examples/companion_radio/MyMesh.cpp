@@ -528,7 +528,7 @@ ContactInfo* MyMesh::findHomeCompanion() {
 // these distances its error is far below the thresholds it feeds.
 double MyMesh::metresFromLastAck() const {
   if (_last_beacon_lat == 0.0 && _last_beacon_lon == 0.0) return -1.0;
-  if (sensors.node_lat == 0.0 && sensors.node_lon == 0.0) return -1.0;
+  if (!trackerHasPosition()) return -1.0;
   double dy = (sensors.node_lat - _last_beacon_lat) * 111320.0;
   double dx = (sensors.node_lon - _last_beacon_lon) * 111320.0 * cos(sensors.node_lat * PI / 180.0);
   return sqrt(dx*dx + dy*dy);
@@ -1037,7 +1037,7 @@ void MyMesh::trackerGiveUp() {
     if (_tracker_send.num_direct > _outage_max_direct) _outage_max_direct = _tracker_send.num_direct;
   }
 
-  if (!was_debug && (sensors.node_lat != 0.0 || sensors.node_lon != 0.0)) {
+  if (!was_debug && trackerHasPosition()) {
     queueBacklog(sensors.node_lat, sensors.node_lon, sensors.node_altitude,
                  board.getBattMilliVolts(), getRTCClock()->getCurrentTime());
   }
@@ -1637,6 +1637,8 @@ void MyMesh::begin() {
   _store->loadPrefs(_prefs);
   sensors.node_lat = _prefs.node_lat;
   sensors.node_lon = _prefs.node_lon;
+  _boot_lat = sensors.node_lat;   // the stored position is not a fix: beacons wait until GPS moves off it
+  _boot_lon = sensors.node_lon;
 
   // sanitise bad pref values
   _prefs.rx_delay_base = constrain(_prefs.rx_delay_base, 0, 20.0f);
@@ -3308,6 +3310,16 @@ void MyMesh::checkSerialInterface() {
   }
 }
 
+// A tracker beacon needs a real fix from this boot. The position loaded from prefs at start
+// can be days old and far away, and a corrupt fix can carry coordinates out of range.
+bool MyMesh::trackerHasPosition() const {
+  double lat = sensors.node_lat, lon = sensors.node_lon;
+  if (lat == 0.0 && lon == 0.0) return false;
+  if (lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) return false;
+  if (lat == _boot_lat && lon == _boot_lon) return false;
+  return true;
+}
+
 #if ENV_INCLUDE_GPS == 1
 // The beacon message itself carries the position, so the flood advert that used to go
 // out with every beacon only loaded the mesh (the T1000e topped the flood-advert
@@ -3337,7 +3349,7 @@ void MyMesh::loop() {
 #if ENV_INCLUDE_GPS == 1
   // Periodic GPS tracker beacon: flood an advert with current position.
   if (_prefs.gps_enabled && _prefs.gps_interval > 0 && _next_tracker_beacon > 0 &&
-      (sensors.node_lat != 0.0 || sensors.node_lon != 0.0) &&
+      trackerHasPosition() &&
       millisHasNowPassed(_next_tracker_beacon)) {
     _next_tracker_beacon = millis() + (unsigned long)trackerIntervalSecs() * 1000UL;
     maybeTrackerFloodAdvert();
@@ -3352,7 +3364,7 @@ void MyMesh::loop() {
     // the interval may have been stretched while stationary: pull it back in
     if (was_idle) _next_tracker_beacon = millis() + (unsigned long)_prefs.gps_interval * 1000UL;
     if (millisHasNowPassed(_last_motion_beacon) &&
-        (sensors.node_lat != 0.0 || sensors.node_lon != 0.0)) {
+        trackerHasPosition()) {
       _last_motion_beacon = millis() + 5UL * 60UL * 1000UL;
       maybeTrackerFloodAdvert();
       sendTrackerBeacon("motion", false);
@@ -3364,7 +3376,7 @@ void MyMesh::loop() {
   // device can be seen to be alive. Off unless TRACKER_DEBUG_BEACON_MINS is set.
   if (_debug_beacon_timer > 0 && millisHasNowPassed(_debug_beacon_timer)) {
     _debug_beacon_timer = millis() + TRACKER_DEBUG_BEACON_MINS * 60UL * 1000UL;
-    if (sensors.node_lat != 0.0 || sensors.node_lon != 0.0) {
+    if (trackerHasPosition()) {
       auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
       if (pkt) sendFlood(pkt);
     }

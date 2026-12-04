@@ -176,7 +176,8 @@ void T1000SensorManager::loop() {
   _nmea->loop();
 
   if (millis() > next_gps_update) {
-    if (_nmea->isGpsOn() && _nmea->hasValidFix()) {
+    if (_nmea->isGpsOn() && _nmea->hasValidFix()
+        && labs(_nmea->getLatitude()) <= 90000000L && labs(_nmea->getLongitude()) <= 180000000L) {  // drop corrupt fixes
       node_lat = ((double)_nmea->getLatitude())/1000000.;
       node_lon = ((double)_nmea->getLongitude())/1000000.;
       node_altitude = ((double)_nmea->getAltitude()) / 1000.0;
