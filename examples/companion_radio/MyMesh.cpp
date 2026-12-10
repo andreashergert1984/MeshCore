@@ -3327,7 +3327,11 @@ bool MyMesh::trackerHasPosition() const {
 void MyMesh::maybeTrackerFloodAdvert() {
   if (_next_tracker_advert != 0 && !millisHasNowPassed(_next_tracker_advert)) return;
   _next_tracker_advert = millis() + TRACKER_FLOOD_ADVERT_MIN_SECS * 1000UL;
-  auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+  // honour the advert location policy: the beacon message already carries the position
+  // to the companion, so the public advert does not have to
+  auto pkt = (_prefs.advert_loc_policy == ADVERT_LOC_NONE)
+      ? createSelfAdvert(_prefs.node_name)
+      : createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
   if (pkt) sendFlood(pkt);
 }
 #endif
@@ -3377,7 +3381,9 @@ void MyMesh::loop() {
   if (_debug_beacon_timer > 0 && millisHasNowPassed(_debug_beacon_timer)) {
     _debug_beacon_timer = millis() + TRACKER_DEBUG_BEACON_MINS * 60UL * 1000UL;
     if (trackerHasPosition()) {
-      auto pkt = createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
+      auto pkt = (_prefs.advert_loc_policy == ADVERT_LOC_NONE)
+          ? createSelfAdvert(_prefs.node_name)
+          : createSelfAdvert(_prefs.node_name, sensors.node_lat, sensors.node_lon);
       if (pkt) sendFlood(pkt);
     }
     sendTrackerBeacon("debug", true);
